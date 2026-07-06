@@ -35,6 +35,11 @@ runtime-checkable Protocols) together with the `PROTOCOL_MEMBERS` registry
 in `tests/test_protocols.py`, which pins every Protocol's exact member set
 — a seam change that isn't reflected there fails the suite.
 
+The package also ships `atomic_io` and `backoff` as standalone utilities.
+The orchestrator loop itself does **not** call them — they moved here
+because Cartridge2's checkpoint/storage code consumes them; a consumer
+wires them in only if it wants them.
+
 ## Wiring example (Cartridge2, the reference consumer)
 
 Cartridge2's composition root is
