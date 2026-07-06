@@ -8,6 +8,7 @@ from training_core import protocols
 from training_core.protocols import (
     EvalResultsLike,
     GameConfigLike,
+    HeadToHeadEvalLike,
     PolicyLike,
     ReplayBuffer,
     SolverEvalResultsLike,
@@ -28,6 +29,10 @@ from training_core.protocols import (
 PROTOCOL_MEMBERS: dict[type, tuple[str, ...]] = {
     EvalResultsLike: ("player1_win_rate", "player2_win_rate", "draw_rate"),
     GameConfigLike: (),
+    # A __call__ Protocol's sole member IS __call__ (any callable conforms at
+    # runtime; the six-keyword signature is a static contract, behaviorally
+    # pinned by TestSeamWiring's keyword-set test in test_eval_runner.py).
+    HeadToHeadEvalLike: ("__call__",),
     PolicyLike: (),
     ReplayBuffer: ("clear_transitions", "vacuum", "count", "close"),
     SolverEvalResultsLike: (

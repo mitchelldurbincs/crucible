@@ -11,6 +11,7 @@ from typing import Protocol, runtime_checkable
 __all__ = [
     "EvalResultsLike",
     "GameConfigLike",
+    "HeadToHeadEvalLike",
     "PolicyLike",
     "ReplayBuffer",
     "SolverEvalResultsLike",
@@ -94,6 +95,30 @@ class EvalResultsLike(Protocol):
 
 
 @runtime_checkable
+class HeadToHeadEvalLike(Protocol):
+    """Head-to-head evaluation callable injected into ``EvalRunner``.
+
+    Derivation: ``EvalRunner`` invokes its injected ``run_eval`` with exactly
+    these six keywords (candidate-vs-best and candidate-vs-random alike); the
+    TestSeamWiring keyword-set test is the behavioral pin. Cartridge2's
+    ``evaluator.evaluate`` is the reference implementation. This Protocol's
+    single member is ``__call__``, so at runtime ``isinstance()`` accepts any
+    callable -- the keyword signature is enforced statically.
+    """
+
+    def __call__(
+        self,
+        *,
+        player1: PolicyLike,
+        player2: PolicyLike,
+        env_id: str,
+        config: GameConfigLike,
+        num_games: int,
+        verbose: bool,
+    ) -> EvalResultsLike: ...
+
+
+@runtime_checkable
 class SolverOverallLike(Protocol):
     """Aggregate move-quality slice behind ``SolverEvalResultsLike.overall``.
 
@@ -149,6 +174,11 @@ class SolverHooks(Protocol):
     whole run and hands it back via ``evaluate(scorer=...)``), and
     ``evaluate`` replaces ``solver_evaluate`` with its keyword call
     preserved. ``EvalRunner(solver=None)`` disables every solver path.
+
+    Exception contract: ``ImportError`` or ``RuntimeError`` raised by
+    ``make_scorer`` or ``evaluate`` is fail-soft -- eval_runner logs a
+    warning and disables solver eval for the rest of the run. Any other
+    exception propagates and aborts that iteration's evaluation entirely.
     """
 
     def make_scorer(self) -> object: ...

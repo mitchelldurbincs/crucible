@@ -8,8 +8,8 @@ import time
 from typing import TYPE_CHECKING, Callable
 
 from ..protocols import (
-    EvalResultsLike,
     GameConfigLike,
+    HeadToHeadEvalLike,
     PolicyLike,
     SolverEvalResultsLike,
     SolverHooks,
@@ -46,7 +46,7 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
         *,
         policy_loader: Callable[[str, float], PolicyLike],
         baseline_policy_factory: Callable[[], PolicyLike],
-        run_eval: Callable[..., EvalResultsLike],
+        run_eval: HeadToHeadEvalLike,
         game_config_getter: Callable[[str], GameConfigLike],
         solver: SolverHooks | None = None,
     ):
@@ -99,8 +99,8 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
     def _run_solver_eval(self, model_path, game_config) -> SolverEvalResultsLike | None:
         """Score the candidate model's moves against the perfect solver.
 
-        Fail-soft: any solver problem (bitbully missing, calibration or
-        desync failure) logs a warning and disables solver eval for the
+        Fail-soft: any solver problem (solver backend missing, calibration
+        or desync failure) logs a warning and disables solver eval for the
         rest of the run — training must never crash over metrics.
         """
         if not self._solver_enabled():
