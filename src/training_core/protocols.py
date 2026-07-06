@@ -8,7 +8,16 @@ signatures are enforced statically by type checkers.
 
 from typing import Protocol, runtime_checkable
 
-__all__ = ["ReplayBuffer", "WandbConfigLike"]
+__all__ = [
+    "EvalResultsLike",
+    "GameConfigLike",
+    "PolicyLike",
+    "ReplayBuffer",
+    "SolverEvalResultsLike",
+    "SolverHooks",
+    "SolverOverallLike",
+    "WandbConfigLike",
+]
 
 
 @runtime_checkable
@@ -35,3 +44,123 @@ class WandbConfigLike(Protocol):
     tags: list[str]
     init_timeout_seconds: float
     required: bool
+
+
+@runtime_checkable
+class PolicyLike(Protocol):
+    """Game-playing policy as ``EvalRunner`` sees it: an opaque token.
+
+    Derivation: eval_runner obtains policies from its injected
+    ``policy_loader``/``baseline_policy_factory`` and passes them straight
+    into the injected ``run_eval`` and ``SolverHooks.evaluate`` -- it never
+    reads a policy attribute or method itself, so this Protocol is
+    deliberately member-free (structurally, any object conforms). The real
+    policy surface (Cartridge2's ``Policy``: ``name``, ``select_action``) is
+    a contract between the host's loader and the host's eval callables.
+    """
+
+
+@runtime_checkable
+class GameConfigLike(Protocol):
+    """Game configuration as ``EvalRunner`` sees it: an opaque token.
+
+    Derivation: eval_runner fetches it once per ``run()`` via the injected
+    ``game_config_getter`` and passes it unchanged to ``run_eval`` and
+    ``SolverHooks.evaluate`` (including the best-model backfill path in
+    ``PromotionMixin._ensure_best_solver_rate``). No attribute of it is read
+    by the moved code, so this Protocol is deliberately member-free
+    (structurally, any object conforms).
+    """
+
+
+@runtime_checkable
+class EvalResultsLike(Protocol):
+    """Head-to-head evaluation results consumed by ``EvalRunner``.
+
+    Derivation: exactly the attributes eval_runner reads on the value
+    returned by its injected ``run_eval`` (win/draw/loss logging plus the
+    promotion decision in ``_evaluate_vs_best``/``_evaluate_vs_random``);
+    Cartridge2's ``EvalResults`` is the reference implementation.
+    """
+
+    @property
+    def player1_win_rate(self) -> float: ...
+
+    @property
+    def player2_win_rate(self) -> float: ...
+
+    @property
+    def draw_rate(self) -> float: ...
+
+
+@runtime_checkable
+class SolverOverallLike(Protocol):
+    """Aggregate move-quality slice behind ``SolverEvalResultsLike.overall``.
+
+    Derivation: exactly the attributes read on ``results.overall`` by
+    eval_runner (solver log line, candidate rate), ``PromotionMixin``
+    (best-model rate backfill), and ``EvalReportingMixin`` (eval record and
+    W&B solver metrics); Cartridge2's ``BucketStats`` is the reference
+    implementation.
+    """
+
+    positions: int
+    blunders_win_to_draw: int
+    blunders_win_to_loss: int
+    blunders_draw_to_loss: int
+
+    @property
+    def value_optimal_rate(self) -> float: ...
+
+    @property
+    def exact_best_rate(self) -> float: ...
+
+    @property
+    def blunder_rate(self) -> float: ...
+
+
+@runtime_checkable
+class SolverEvalResultsLike(Protocol):
+    """Per-model solver-eval results consumed by the orchestrator modules.
+
+    Replaces eval_reporting's former ``SolverEvalResults = Any`` alias.
+    Derivation: exactly the members eval_runner and ``EvalReportingMixin``
+    touch -- ``overall`` (see ``SolverOverallLike``), ``to_dict()`` for the
+    solver-history entry, and ``model_wins``/``games``/``wall_time_seconds``
+    for the W&B solver metrics; Cartridge2's ``SolverEvalResults`` is the
+    reference implementation.
+    """
+
+    overall: SolverOverallLike
+    model_wins: int
+    games: int
+    wall_time_seconds: float
+
+    def to_dict(self) -> dict: ...
+
+
+@runtime_checkable
+class SolverHooks(Protocol):
+    """Perfect-solver scoring backend injected into ``EvalRunner``.
+
+    Bundles what eval_runner previously imported from Cartridge2's
+    solver_eval: ``make_scorer`` replaces ``SolverScorer()`` construction
+    (the scorer is opaque to training-core -- eval_runner caches it for the
+    whole run and hands it back via ``evaluate(scorer=...)``), and
+    ``evaluate`` replaces ``solver_evaluate`` with its keyword call
+    preserved. ``EvalRunner(solver=None)`` disables every solver path.
+    """
+
+    def make_scorer(self) -> object: ...
+
+    def evaluate(
+        self,
+        *,
+        model: PolicyLike,
+        opponent: PolicyLike,
+        scorer: object,
+        env_id: str,
+        config: GameConfigLike,
+        num_games: int,
+        seed: int,
+    ) -> SolverEvalResultsLike: ...

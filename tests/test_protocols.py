@@ -5,7 +5,16 @@ import typing
 import pytest
 
 from training_core import protocols
-from training_core.protocols import ReplayBuffer, WandbConfigLike
+from training_core.protocols import (
+    EvalResultsLike,
+    GameConfigLike,
+    PolicyLike,
+    ReplayBuffer,
+    SolverEvalResultsLike,
+    SolverHooks,
+    SolverOverallLike,
+    WandbConfigLike,
+)
 
 # Single source of truth: every Protocol exported by training_core.protocols,
 # mapped to its complete member list. This registry drives the complete-fake
@@ -14,9 +23,30 @@ from training_core.protocols import ReplayBuffer, WandbConfigLike
 # one new dict entry. The complete-fake test proves no Protocol member is
 # missing from these lists, and the missing-one-member test proves the lists
 # contain no extras, so together they pin the lists to the Protocol
-# definitions exactly.
+# definitions exactly. An empty tuple registers a deliberately member-free
+# Protocol (see test_member_free_protocols_accept_any_object).
 PROTOCOL_MEMBERS: dict[type, tuple[str, ...]] = {
+    EvalResultsLike: ("player1_win_rate", "player2_win_rate", "draw_rate"),
+    GameConfigLike: (),
+    PolicyLike: (),
     ReplayBuffer: ("clear_transitions", "vacuum", "count", "close"),
+    SolverEvalResultsLike: (
+        "overall",
+        "to_dict",
+        "model_wins",
+        "games",
+        "wall_time_seconds",
+    ),
+    SolverHooks: ("make_scorer", "evaluate"),
+    SolverOverallLike: (
+        "positions",
+        "value_optimal_rate",
+        "exact_best_rate",
+        "blunder_rate",
+        "blunders_win_to_draw",
+        "blunders_win_to_loss",
+        "blunders_draw_to_loss",
+    ),
     WandbConfigLike: (
         "enabled",
         "project",
@@ -77,6 +107,16 @@ def test_fake_wandb_config_satisfies_protocol():
 
 def test_wandb_config_is_runtime_checkable():
     assert not isinstance(object(), WandbConfigLike)
+
+
+def test_member_free_protocols_accept_any_object():
+    # PolicyLike and GameConfigLike are deliberately member-free: EvalRunner
+    # only passes these objects between its injected callables and never
+    # touches their attributes, so structurally *any* object conforms. This
+    # also documents that isinstance() against them is not a useful runtime
+    # guard -- they exist as annotation-level contracts.
+    assert isinstance(object(), PolicyLike)
+    assert isinstance(object(), GameConfigLike)
 
 
 @pytest.mark.parametrize(

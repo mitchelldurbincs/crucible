@@ -8,15 +8,11 @@ defined there (``self.config``, ``self.best_model_iteration``,
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable
+
+from ..protocols import SolverEvalResultsLike
 
 logger = logging.getLogger(__name__)
-
-# Solver results stay duck-typed: training-core has no solver dependency.
-# The mixin touches ``.overall`` (rate/count attributes), ``.to_dict()``,
-# ``.model_wins``, ``.games``, and ``.wall_time_seconds`` -- Cartridge2's
-# ``SolverEvalResults`` is the reference implementation.
-SolverEvalResults = Any
 
 
 def _noop_solver_stats_appender(entry: dict, output_path: Path) -> None:
@@ -49,7 +45,7 @@ class EvalReportingMixin:
         became_new_best: bool,
         vs_random_win_rate: float | None,
         vs_random_draw_rate: float | None,
-        solver_results: "SolverEvalResults | None",
+        solver_results: SolverEvalResultsLike | None,
         promotion_metric: str,
     ) -> dict:
         """Assemble one eval-history record.
@@ -88,7 +84,7 @@ class EvalReportingMixin:
         }
 
     def _append_solver_history(
-        self, solver_results: "SolverEvalResults | None", iteration: int
+        self, solver_results: SolverEvalResultsLike | None, iteration: int
     ) -> None:
         """Append this iteration's solver results to solver_stats.json."""
         if solver_results is None:
@@ -105,7 +101,7 @@ class EvalReportingMixin:
         self._solver_stats_appender(solver_entry, self.config.solver_stats_path)
 
     def _log_eval_to_wandb(
-        self, eval_record: dict, solver_results: "SolverEvalResults | None"
+        self, eval_record: dict, solver_results: SolverEvalResultsLike | None
     ) -> None:
         """Mirror the eval record (plus solver detail) to W&B, dropping Nones."""
         if self.wandb_logger is None:
