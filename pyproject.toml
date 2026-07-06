@@ -1,11 +1,16 @@
 [build-system]
-requires = ["setuptools>=64"]
+# >=77 for PEP 639 license metadata (SPDX expression + license-files).
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "training-core"
 version = "0.1.0"
 description = "Training-orchestration core extracted from Cartridge2; backends injected via Protocols."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Mitchell Durbin" }]
 requires-python = ">=3.10"
 # Zero hard runtime dependencies -- deliberate. Integrations are optional extras.
 dependencies = []
