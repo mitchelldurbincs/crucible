@@ -26,6 +26,10 @@ from .stats_manager import StatsManager
 
 logger = logging.getLogger(__name__)
 
+# Restrict ``import *`` to the public API so the Cartridge2 composition-root
+# shim (from ...orchestrator import *) does not leak this module's imports.
+__all__ = ["Orchestrator", "TrainSpec"]
+
 
 @dataclass
 class TrainSpec:
