@@ -37,7 +37,9 @@ class TrainSpec:
 
     Mirrors exactly the keyword set the pre-move orchestrator passed to
     Cartridge2's ``TrainerConfig`` -- field names, types, and (for the two
-    constants the orchestrator hardcodes) defaults. The host's
+    constants the loop controls, ``max_wait``/``eval_interval``) defaults;
+    the field defaults below are the single source for those constants,
+    which ``_run_trainer`` deliberately does not override. The host's
     ``trainer_factory`` converts it into its own trainer configuration;
     training-core attaches no meaning to the values beyond constructing them.
     """
@@ -224,8 +226,8 @@ class Orchestrator:
             learning_rate=self.config.learning_rate,
             checkpoint_interval=self.config.checkpoint_interval,
             device=self.config.resolve_device(),
-            max_wait=60.0,  # Short timeout since we know data exists
-            eval_interval=0,  # Disable trainer's built-in eval, we do it ourselves
+            # max_wait / eval_interval: TrainSpec's field defaults are the
+            # single source for these two loop-controlled constants.
             lr_total_steps=lr_total_steps,  # Continuous LR decay across iterations
             shutdown_check=lambda: self._shutdown_requested,  # Pass shutdown check
             metrics_hook=self._train_metrics_hook,  # Forward step metrics to W&B
