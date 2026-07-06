@@ -6,7 +6,9 @@ import pytest
 
 from training_core import protocols
 from training_core.protocols import (
+    ActorRunnerLike,
     EvalResultsLike,
+    EvalRunnerLike,
     GameConfigLike,
     HeadToHeadEvalLike,
     PolicyLike,
@@ -14,6 +16,8 @@ from training_core.protocols import (
     SolverEvalResultsLike,
     SolverHooks,
     SolverOverallLike,
+    TrainerLike,
+    TrainStatsLike,
     WandbConfigLike,
 )
 
@@ -27,7 +31,9 @@ from training_core.protocols import (
 # definitions exactly. An empty tuple registers a deliberately member-free
 # Protocol (see test_member_free_protocols_accept_any_object).
 PROTOCOL_MEMBERS: dict[type, tuple[str, ...]] = {
+    ActorRunnerLike: ("run",),
     EvalResultsLike: ("player1_win_rate", "player2_win_rate", "draw_rate"),
+    EvalRunnerLike: ("run", "best_iteration"),
     GameConfigLike: (),
     # A __call__ Protocol's sole member IS __call__ (any callable conforms at
     # runtime; the six-keyword signature is a static contract, behaviorally
@@ -52,6 +58,8 @@ PROTOCOL_MEMBERS: dict[type, tuple[str, ...]] = {
         "blunders_win_to_loss",
         "blunders_draw_to_loss",
     ),
+    TrainerLike: ("train",),
+    TrainStatsLike: ("total_loss",),
     WandbConfigLike: (
         "enabled",
         "project",

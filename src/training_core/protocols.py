@@ -9,7 +9,9 @@ signatures are enforced statically by type checkers.
 from typing import Protocol, runtime_checkable
 
 __all__ = [
+    "ActorRunnerLike",
     "EvalResultsLike",
+    "EvalRunnerLike",
     "GameConfigLike",
     "HeadToHeadEvalLike",
     "PolicyLike",
@@ -17,6 +19,8 @@ __all__ = [
     "SolverEvalResultsLike",
     "SolverHooks",
     "SolverOverallLike",
+    "TrainStatsLike",
+    "TrainerLike",
     "WandbConfigLike",
 ]
 
@@ -32,6 +36,66 @@ class ReplayBuffer(Protocol):
     def count(self, env_id: str) -> int: ...
 
     def close(self) -> None: ...
+
+
+@runtime_checkable
+class ActorRunnerLike(Protocol):
+    """Self-play generation phase as the ``Orchestrator`` drives it.
+
+    Derivation: the orchestrator constructs one per run via its injected
+    ``actor_runner_factory(config, shutdown_check=...)`` and only calls
+    ``run(num_episodes, iteration, trace_id=...)``, unpacking the
+    ``(success, elapsed_seconds)`` result; training-core's ``ActorRunner``
+    is the reference implementation.
+    """
+
+    def run(
+        self, num_episodes: int, iteration: int, trace_id: str | None = None
+    ) -> tuple[bool, float]: ...
+
+
+@runtime_checkable
+class EvalRunnerLike(Protocol):
+    """Evaluation phase as the ``Orchestrator`` drives it.
+
+    Derivation: the orchestrator constructs one per run via its injected
+    ``eval_runner_factory(config, wandb_logger=...)``, calls
+    ``run(iteration, eval_history)`` (unpacking win rate, draw rate, and
+    elapsed seconds), and reads ``best_iteration`` for the startup summary
+    and the post-eval frontend stats update; training-core's ``EvalRunner``
+    is the reference implementation.
+    """
+
+    def run(
+        self, iteration: int, eval_history: list[dict]
+    ) -> tuple[float | None, float | None, float]: ...
+
+    @property
+    def best_iteration(self) -> int | None: ...
+
+
+@runtime_checkable
+class TrainStatsLike(Protocol):
+    """Final training statistics as the ``Orchestrator`` reads them.
+
+    Derivation: exactly the attribute the orchestrator reads (one
+    completion log line) on the value returned by ``TrainerLike.train``;
+    Cartridge2's ``TrainerStats`` is the reference implementation.
+    """
+
+    total_loss: float
+
+
+@runtime_checkable
+class TrainerLike(Protocol):
+    """One iteration's training phase, built by the injected trainer factory.
+
+    Derivation: the orchestrator obtains one per iteration via
+    ``trainer_factory(TrainSpec(...))`` and only calls ``train()``;
+    Cartridge2's ``Trainer`` is the reference implementation.
+    """
+
+    def train(self) -> TrainStatsLike: ...
 
 
 @runtime_checkable
