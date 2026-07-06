@@ -62,6 +62,35 @@ def make_fake_wandb(init_exception: Exception | None = None) -> types.SimpleName
     return fake
 
 
+@pytest.fixture
+def tmp_git_repo(tmp_path):
+    """Throwaway git repo with one commit.
+
+    The git-commit tests shell out to ``git`` in the CWD, so they chdir
+    here instead of depending on pytest being launched inside a checkout.
+    """
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "user.name=test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "init",
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    return tmp_path
+
+
 class TestNullFallbacks:
     """Every disabled/unavailable path returns a working null logger."""
 
@@ -175,12 +204,13 @@ class TestActivePath:
         assert kwargs["config"]["seed"] == 42
         assert kwargs["reinit"] == "finish_previous"
 
-    def test_git_commit_injected_into_config(self, fake):
+    def test_git_commit_injected_into_config(self, fake, tmp_git_repo, monkeypatch):
+        monkeypatch.chdir(tmp_git_repo)
         make_logger(
             wandb_config=wandb_config(enabled=True), run_name="r", run_config={}
         )
         kwargs = fake.calls["init"][0]
-        # This repo is a git checkout, so a commit hash must be captured.
+        # CWD is a git checkout, so a commit hash must be captured.
         assert kwargs["config"].get("git_commit")
 
     def test_env_vars_override_config(self, fake, monkeypatch):
@@ -230,16 +260,17 @@ class TestActivePath:
 
 
 class TestHelpers:
-    def test_git_commit_short_in_repo(self):
+    def test_git_commit_short_in_repo(self, tmp_git_repo, monkeypatch):
+        monkeypatch.chdir(tmp_git_repo)
         commit = _git_commit_short()
         assert commit is not None
         assert len(commit) >= 7
 
-    def test_git_commit_short_failure_returns_none(self, monkeypatch):
-        def raising(*args, **kwargs):
-            raise subprocess.CalledProcessError(128, "git")
-
-        monkeypatch.setattr(subprocess, "check_output", raising)
+    def test_git_commit_short_failure_returns_none(self, tmp_path, monkeypatch):
+        # A non-git CWD makes the real `git rev-parse` fail (exit 128); the
+        # ceiling stops repository discovery from escaping the tmp dir.
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
         assert _git_commit_short() is None
 
     def test_normalize_tags(self):
