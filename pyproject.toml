@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "training-core"
+version = "0.1.0"
+description = "Training-orchestration core extracted from Cartridge2; backends injected via Protocols."
+requires-python = ">=3.10"
+# Zero hard runtime dependencies -- deliberate. Integrations are optional extras.
+dependencies = []
+
+[project.optional-dependencies]
+wandb = ["wandb>=0.16"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
