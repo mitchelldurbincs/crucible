@@ -4,23 +4,29 @@ import typing
 
 import pytest
 
+from training_core import protocols
 from training_core.protocols import ReplayBuffer, WandbConfigLike
 
-# Single source of truth for each Protocol's member list, used to derive the
-# member-pinning parametrizations below. The complete-fake test proves no
-# Protocol member is missing from these lists, and the missing-one-member
-# test proves the lists contain no extras, so together they pin the lists to
-# the Protocol definitions exactly.
-REPLAY_BUFFER_MEMBERS = ("clear_transitions", "vacuum", "count", "close")
-WANDB_CONFIG_MEMBERS = (
-    "enabled",
-    "project",
-    "entity",
-    "group",
-    "tags",
-    "init_timeout_seconds",
-    "required",
-)
+# Single source of truth: every Protocol exported by training_core.protocols,
+# mapped to its complete member list. This registry drives the complete-fake
+# test, the missing-one-member parametrization, and the 3.12
+# get_protocol_members cross-check below -- registering a future Protocol is
+# one new dict entry. The complete-fake test proves no Protocol member is
+# missing from these lists, and the missing-one-member test proves the lists
+# contain no extras, so together they pin the lists to the Protocol
+# definitions exactly.
+PROTOCOL_MEMBERS: dict[type, tuple[str, ...]] = {
+    ReplayBuffer: ("clear_transitions", "vacuum", "count", "close"),
+    WandbConfigLike: (
+        "enabled",
+        "project",
+        "entity",
+        "group",
+        "tags",
+        "init_timeout_seconds",
+        "required",
+    ),
+}
 
 # runtime_checkable isinstance() verifies member *presence* only (see the
 # protocols module docstring), so any non-None value marks a member present.
@@ -76,13 +82,13 @@ def test_wandb_config_is_runtime_checkable():
 @pytest.mark.parametrize(
     ("protocol", "all_members"),
     [
-        pytest.param(ReplayBuffer, REPLAY_BUFFER_MEMBERS, id="ReplayBuffer"),
-        pytest.param(WandbConfigLike, WANDB_CONFIG_MEMBERS, id="WandbConfigLike"),
+        pytest.param(proto, members, id=proto.__name__)
+        for proto, members in PROTOCOL_MEMBERS.items()
     ],
 )
 def test_fake_with_all_listed_members_satisfies_protocol(protocol, all_members):
     # Fails if the Protocol gains a member absent from the source-of-truth
-    # list, keeping the missing-one-member parametrization complete.
+    # registry, keeping the missing-one-member parametrization complete.
     assert isinstance(_fake_with(all_members), protocol)
 
 
@@ -90,23 +96,27 @@ def test_fake_with_all_listed_members_satisfies_protocol(protocol, all_members):
     ("protocol", "all_members", "missing"),
     [
         pytest.param(proto, members, missing, id=f"{proto.__name__}-{missing}")
-        for proto, members in (
-            (ReplayBuffer, REPLAY_BUFFER_MEMBERS),
-            (WandbConfigLike, WANDB_CONFIG_MEMBERS),
-        )
+        for proto, members in PROTOCOL_MEMBERS.items()
         for missing in members
     ],
 )
 def test_fake_missing_one_member_fails_isinstance(protocol, all_members, missing):
     # Pins every member: dropping any single one must break conformance.
-    # Also fails if the list carries an extra name the Protocol never had.
+    # Also fails if the registry carries an extra name the Protocol never had.
     fake = _fake_with(m for m in all_members if m != missing)
     assert not isinstance(fake, protocol)
+
+
+def test_registry_covers_every_exported_protocol():
+    # Enforces the "adding a Protocol = one dict entry" rule: any Protocol
+    # exported by the module must be registered in PROTOCOL_MEMBERS.
+    exported = {getattr(protocols, name) for name in protocols.__all__}
+    assert set(PROTOCOL_MEMBERS) == exported
 
 
 def test_member_lists_match_protocol_definitions():
     get_protocol_members = getattr(typing, "get_protocol_members", None)
     if get_protocol_members is None:
         pytest.skip("typing.get_protocol_members requires Python 3.12+")
-    assert set(REPLAY_BUFFER_MEMBERS) == set(get_protocol_members(ReplayBuffer))
-    assert set(WANDB_CONFIG_MEMBERS) == set(get_protocol_members(WandbConfigLike))
+    for protocol, members in PROTOCOL_MEMBERS.items():
+        assert set(members) == set(get_protocol_members(protocol))

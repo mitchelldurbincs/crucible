@@ -22,3 +22,13 @@ training_core = ["py.typed"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+# Lint/format config mirrors Cartridge2's trainer/pyproject.toml so moved code
+# faces identical gates in both repos. Cartridge2 declares no [tool.black]
+# section (black runs on defaults), so none is declared here either.
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
