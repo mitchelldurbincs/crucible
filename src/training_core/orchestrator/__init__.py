@@ -7,12 +7,14 @@ components. Host-specific pieces are injected: ``LoopConfig.wandb`` takes any
 seam for persisting solver history.
 """
 
+from .actor_runner import ActorRunner
 from .config import IterationStats, LoopConfig
 from .eval_reporting import EvalReportingMixin
 from .promotion import PromotionMixin, should_promote
 from .stats_manager import StatsManager
 
 __all__ = [
+    "ActorRunner",
     "EvalReportingMixin",
     "IterationStats",
     "LoopConfig",
