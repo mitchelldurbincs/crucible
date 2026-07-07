@@ -11,8 +11,8 @@ import time
 
 import pytest
 
-from training_core.orchestrator.actor_runner import ActorRunner
-from training_core.orchestrator.config import LoopConfig
+from crucible.orchestrator.actor_runner import ActorRunner
+from crucible.orchestrator.config import LoopConfig
 
 
 def make_fake_actor(tmp_path, exit_code=0, sleep_secs=0.0):

@@ -78,7 +78,7 @@ class LoopConfig:
     promotion_metric: str = "win_rate"  # "win_rate" or "solver_optimal"
     promotion_margin: float = 0.01  # solver_optimal: candidate must exceed best by this
 
-    # W&B logging (one run per loop invocation). training-core ships no W&B
+    # W&B logging (one run per loop invocation). crucible ships no W&B
     # config of its own, so the default is None; host repos supply a concrete
     # WandbConfigLike (Cartridge2's shim subclass restores its old default).
     wandb: WandbConfigLike | None = None

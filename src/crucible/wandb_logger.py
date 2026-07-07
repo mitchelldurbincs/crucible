@@ -20,7 +20,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
-    from training_core.protocols import WandbConfigLike
+    from crucible.protocols import WandbConfigLike
 
 logger = logging.getLogger(__name__)
 

@@ -1,6 +1,6 @@
 """Tests for the orchestrator configuration dataclasses."""
 
-from training_core.orchestrator.config import LoopConfig
+from crucible.orchestrator.config import LoopConfig
 
 
 class TestLoopConfig:
@@ -23,7 +23,7 @@ class TestLoopConfig:
         assert config.get_num_simulations(1000) == 400
 
     def test_wandb_defaults_to_none(self):
-        # training-core ships no W&B config of its own: hosts inject a
+        # crucible ships no W&B config of its own: hosts inject a
         # WandbConfigLike (Cartridge2's shim subclass restores its old
         # WandbConfig() default for that repo's callers).
         assert LoopConfig().wandb is None

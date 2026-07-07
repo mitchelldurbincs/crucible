@@ -34,7 +34,7 @@ EVAL_TEMPERATURE = 0.2
 class EvalRunner(PromotionMixin, EvalReportingMixin):
     """Manages model evaluation and best model (gatekeeper) tracking.
 
-    Evaluation backends are constructor-injected (training-core ships no
+    Evaluation backends are constructor-injected (crucible ships no
     policies, eval loop, game configs, or solver); Cartridge2's shim wires
     in OnnxPolicy/RandomPolicy/evaluate/get_config/solver_eval.
     """

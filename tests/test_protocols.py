@@ -1,11 +1,11 @@
-"""Tests for the structural interfaces in training_core.protocols."""
+"""Tests for the structural interfaces in crucible.protocols."""
 
 import typing
 
 import pytest
 
-from training_core import protocols
-from training_core.protocols import (
+from crucible import protocols
+from crucible.protocols import (
     ActorRunnerLike,
     EvalResultsLike,
     EvalRunnerLike,
@@ -21,7 +21,7 @@ from training_core.protocols import (
     WandbConfigLike,
 )
 
-# Single source of truth: every Protocol exported by training_core.protocols,
+# Single source of truth: every Protocol exported by crucible.protocols,
 # mapped to its complete member list. This registry drives the complete-fake
 # test, the missing-one-member parametrization, and the 3.12
 # get_protocol_members cross-check below -- registering a future Protocol is

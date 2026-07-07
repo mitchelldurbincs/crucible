@@ -4,8 +4,8 @@ import json
 
 import pytest
 
-from training_core.orchestrator.config import IterationStats, LoopConfig
-from training_core.orchestrator.stats_manager import StatsManager
+from crucible.orchestrator.config import IterationStats, LoopConfig
+from crucible.orchestrator.stats_manager import StatsManager
 
 
 def make_iteration_stats(iteration):

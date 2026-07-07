@@ -4,7 +4,7 @@ TestWandbLifecycle (4 tests) and TestAutoResume (3 tests) moved from
 Cartridge2's tests/test_orchestrator_wandb.py, converted from module-global
 monkeypatching (create_replay_buffer) to constructor injection through the
 new factory seams. The W&B logger is deliberately NOT a seam (the
-orchestrator builds it via training-core's own make_logger), so these tests
+orchestrator builds it via crucible's own make_logger), so these tests
 keep monkeypatching the make_logger module global exactly as before the
 move. TestSeamWiring pins the factory call shapes, TrainSpec construction,
 and trace propagation; TestIterationFlow drives one full iteration through
@@ -14,10 +14,10 @@ fakes.
 import json
 from types import SimpleNamespace
 
-from training_core.orchestrator import orchestrator as orchestrator_module
-from training_core.orchestrator.config import IterationStats, LoopConfig
-from training_core.orchestrator.orchestrator import Orchestrator, TrainSpec
-from training_core.orchestrator.stats_manager import StatsManager
+from crucible.orchestrator import orchestrator as orchestrator_module
+from crucible.orchestrator.config import IterationStats, LoopConfig
+from crucible.orchestrator.orchestrator import Orchestrator, TrainSpec
+from crucible.orchestrator.stats_manager import StatsManager
 
 
 class RecordingLogger:

@@ -4,7 +4,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "training-core"
+name = "crucible"
 version = "0.1.0"
 description = "Training-orchestration core extracted from Cartridge2; backends injected via Protocols."
 readme = "README.md"
@@ -22,7 +22,7 @@ wandb = ["wandb>=0.16"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-training_core = ["py.typed"]
+crucible = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

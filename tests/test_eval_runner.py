@@ -4,7 +4,7 @@ Moved from Cartridge2 and converted from module-level monkeypatching to
 constructor injection: policies, head-to-head eval, game config, and solver
 scoring all arrive through EvalRunner's seams, so these tests double as the
 seam contract. Solver results are duck-typed stand-ins mirroring Cartridge2's
-``SolverEvalResults`` (training-core ships no solver); Cartridge2 keeps one
+``SolverEvalResults`` (crucible ships no solver); Cartridge2 keeps one
 end-to-end composition test proving its shim writes the real
 solver_stats.json file.
 """
@@ -14,8 +14,8 @@ import logging
 from pathlib import Path
 from types import SimpleNamespace
 
-from training_core.orchestrator.config import LoopConfig
-from training_core.orchestrator.eval_runner import EVAL_TEMPERATURE, EvalRunner
+from crucible.orchestrator.config import LoopConfig
+from crucible.orchestrator.eval_runner import EVAL_TEMPERATURE, EvalRunner
 
 
 class RecordingLogger:
@@ -180,7 +180,7 @@ class TestSolverMetricsInEval:
         assert record["solver_positions"] == 10
 
     def test_solver_history_reaches_injected_appender(self, tmp_path):
-        # Pre-move this asserted solver_stats.json on disk; training-core's
+        # Pre-move this asserted solver_stats.json on disk; crucible's
         # default appender is a no-op, so here an injected appender pins the
         # exact entry run() forwards. Cartridge2 keeps the real-file version
         # as its shim composition test.

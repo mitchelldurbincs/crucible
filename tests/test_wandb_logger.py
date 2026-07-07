@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from training_core.wandb_logger import (
+from crucible.wandb_logger import (
     _ActiveLogger,
     _git_commit_short,
     _normalize_tags,

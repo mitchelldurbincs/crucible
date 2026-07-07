@@ -7,8 +7,8 @@ surface the mixin documents (in Cartridge2 that host is ``EvalRunner``).
 
 import json
 
-from training_core.orchestrator.config import LoopConfig
-from training_core.orchestrator.promotion import PromotionMixin, should_promote
+from crucible.orchestrator.config import LoopConfig
+from crucible.orchestrator.promotion import PromotionMixin, should_promote
 
 
 class PromotionHost(PromotionMixin):

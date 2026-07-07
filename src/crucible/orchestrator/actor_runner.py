@@ -41,7 +41,7 @@ class ActorRunner:
             shutdown_check: Callback that returns True if shutdown was requested.
             binary_candidates: Locations auto-detection searches for the actor
                 binary, in order, when neither config.actor_binary nor the
-                ACTOR_BINARY environment variable resolves it. training-core
+                ACTOR_BINARY environment variable resolves it. crucible
                 knows nothing about host build layouts, so None (the default)
                 and an empty list both mean auto-detection searches nowhere;
                 host repos inject their own paths (Cartridge2's shim passes

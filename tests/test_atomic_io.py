@@ -2,14 +2,14 @@
 
 Written TDD-first against the public surface of Cartridge2's
 ``trainer.atomic_io`` (``atomic_write``, ``atomic_copy``) before the module
-was copied into training_core.
+was copied into crucible.
 """
 
 from pathlib import Path
 
 import pytest
 
-from training_core.atomic_io import atomic_copy, atomic_write
+from crucible.atomic_io import atomic_copy, atomic_write
 
 
 def entries(directory: Path) -> set[str]:

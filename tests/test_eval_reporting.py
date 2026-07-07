@@ -8,8 +8,8 @@ appender receives exactly the (entry, path) call the old code made.
 
 from types import SimpleNamespace
 
-from training_core.orchestrator.config import LoopConfig
-from training_core.orchestrator.eval_reporting import EvalReportingMixin
+from crucible.orchestrator.config import LoopConfig
+from crucible.orchestrator.eval_reporting import EvalReportingMixin
 
 
 class ReportingHost(EvalReportingMixin):
@@ -34,7 +34,7 @@ class TestSolverStatsAppenderSeam:
             make_solver_results({"value_optimal_rate": 0.6}), iteration=3
         )
 
-        # No solver-stats store in training-core: nothing persisted, no error.
+        # No solver-stats store in crucible: nothing persisted, no error.
         assert not host.config.solver_stats_path.exists()
 
     def test_none_results_never_reach_the_appender(self, tmp_path):

@@ -45,7 +45,7 @@ class ActorRunnerLike(Protocol):
     Derivation: the orchestrator constructs one per run via its injected
     ``actor_runner_factory(config, shutdown_check=...)`` and only calls
     ``run(num_episodes, iteration, trace_id=...)``, unpacking the
-    ``(success, elapsed_seconds)`` result; training-core's ``ActorRunner``
+    ``(success, elapsed_seconds)`` result; crucible's ``ActorRunner``
     is the reference implementation.
     """
 
@@ -62,7 +62,7 @@ class EvalRunnerLike(Protocol):
     ``eval_runner_factory(config, wandb_logger=...)``, calls
     ``run(iteration, eval_history)`` (unpacking win rate, draw rate, and
     elapsed seconds), and reads ``best_iteration`` for the startup summary
-    and the post-eval frontend stats update; training-core's ``EvalRunner``
+    and the post-eval frontend stats update; crucible's ``EvalRunner``
     is the reference implementation.
     """
 
@@ -234,7 +234,7 @@ class SolverHooks(Protocol):
 
     Bundles what eval_runner previously imported from Cartridge2's
     solver_eval: ``make_scorer`` replaces ``SolverScorer()`` construction
-    (the scorer is opaque to training-core -- eval_runner caches it for the
+    (the scorer is opaque to crucible -- eval_runner caches it for the
     whole run and hands it back via ``evaluate(scorer=...)``), and
     ``evaluate`` replaces ``solver_evaluate`` with its keyword call
     preserved. ``EvalRunner(solver=None)`` disables every solver path.

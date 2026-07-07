@@ -6,8 +6,8 @@ deterministic and run instantly.
 
 import pytest
 
-from training_core import backoff
-from training_core.backoff import MAX_BACKOFF_INTERVAL, WaitTimeout, wait_with_backoff
+from crucible import backoff
+from crucible.backoff import MAX_BACKOFF_INTERVAL, WaitTimeout, wait_with_backoff
 
 
 class FakeClock:

@@ -1,4 +1,4 @@
-# training-core
+# crucible
 
 **Status: complete for consumer #1 (Cartridge2's AlphaZero loop).** A second
 consumer (GeneralsRL's PPO loop) is planned; see the preview below.
@@ -7,7 +7,7 @@ Training-orchestration core extracted from the Cartridge2 sibling repo. The
 synchronized loop (clear buffer → generate → train → evaluate → promote)
 lives here with **zero hard runtime dependencies**: generation, training,
 and evaluation backends are injected through the `typing.Protocol`
-interfaces in `training_core.protocols`.
+interfaces in `crucible.protocols`.
 
 ## Install
 
@@ -30,7 +30,7 @@ construction):
 | `eval_runner_factory(config, wandb_logger=...)` | Builds the evaluation phase once (after auto-resume); the loop calls `run(iteration, eval_history)` → `(win_rate, draw_rate, elapsed)` and reads `.best_iteration` (`EvalRunnerLike`). |
 | `trace_starter()` | Begins one iteration's tracing context in the host's logging system and returns the trace id, which is forwarded to the actor phase. |
 
-The authoritative surface is `src/training_core/protocols.py` (13
+The authoritative surface is `src/crucible/protocols.py` (13
 runtime-checkable Protocols) together with the `PROTOCOL_MEMBERS` registry
 in `tests/test_protocols.py`, which pins every Protocol's exact member set
 — a seam change that isn't reflected there fails the suite.
@@ -48,7 +48,7 @@ subclass that pre-binds the repo's concrete pieces so the pre-extraction
 `Orchestrator(config)` signature survives:
 
 ```python
-from training_core.orchestrator.orchestrator import Orchestrator as CoreOrchestrator
+from crucible.orchestrator.orchestrator import Orchestrator as CoreOrchestrator
 
 
 class Orchestrator(CoreOrchestrator):
@@ -132,8 +132,8 @@ on a machine with Docker + PostgreSQL + a built Rust actor:
   --env-id tictactoe`; fix every exposed seed knob identically for both
   runs), and capture `data/stats.json` + `data/loop_stats.json`.
 - [ ] **(b) Branch run**: same command, same seeds, on
-  `feat/training-core-extraction` with training-core installed
-  (`pip install -e <path-to-training-core>` before the trainer).
+  `feat/crucible-extraction` with crucible installed
+  (`pip install -e <path-to-crucible>` before the trainer).
 - [ ] **(c) Diff** the two `stats.json` / `loop_stats.json` pairs for
   behavioral equivalence (timing fields will differ; counts, losses, eval
   records, and promotion decisions must not).
@@ -156,14 +156,14 @@ subprocess-run tests are Windows-red, and the composition test runs
    locally.
 
 - [ ] **(d) Publishing steps (ready to apply — deliberately NOT committed;
-  training-core is local-only until this is done)**:
+  crucible is local-only until this is done)**:
 
-  1. Create `github.com/mitchelldurbincs/training-core` (private or
+  1. Create `github.com/mitchelldurbincs/crucible` (private or
      public — the MIT `LICENSE` is already in-repo), then from this
      directory:
 
      ```bash
-     git remote add origin https://github.com/mitchelldurbincs/training-core.git
+     git remote add origin https://github.com/mitchelldurbincs/crucible.git
      git push -u origin master
      ```
 
@@ -173,7 +173,7 @@ subprocess-run tests are Windows-red, and the composition test runs
      list (after `"wandb>=0.16",`):
 
      ```toml
-         "training-core @ git+https://github.com/mitchelldurbincs/training-core",
+         "crucible @ git+https://github.com/mitchelldurbincs/crucible",
      ```
 
      `.github/workflows/ci.yml` — in the `python-test` job, insert this
@@ -181,15 +181,15 @@ subprocess-run tests are Windows-red, and the composition test runs
      `Install package with dev dependencies` step:
 
      ```yaml
-           - name: Install training-core
-             run: pip install "training-core @ git+https://github.com/mitchelldurbincs/training-core"
+           - name: Install crucible
+             run: pip install "crucible @ git+https://github.com/mitchelldurbincs/crucible"
      ```
 
      Notes: with the pyproject line in place, CI's `pip install -e ".[dev]"`
-     would also resolve training-core from GitHub on its own — the explicit
+     would also resolve crucible from GitHub on its own — the explicit
      step just makes failures obvious; a locally pre-installed editable
-     training-core is left untouched (pip satisfies the requirement by
+     crucible is left untouched (pip satisfies the requirement by
      name). If the GitHub repo is **private**, CI additionally needs a PAT
      (the default `GITHUB_TOKEN` cannot read other repos), e.g. a
-     `git config url."https://x-access-token:${{ secrets.TRAINING_CORE_TOKEN }}@github.com/".insteadOf "https://github.com/"`
+     `git config url."https://x-access-token:${{ secrets.CRUCIBLE_TOKEN }}@github.com/".insteadOf "https://github.com/"`
      step before both installs.

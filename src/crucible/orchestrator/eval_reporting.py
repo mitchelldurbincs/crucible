@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 def _noop_solver_stats_appender(entry: dict, output_path: Path) -> None:
     """Default solver-stats appender: records nothing.
 
-    training-core ships no solver-stats store, so appending solver history is
+    crucible ships no solver-stats store, so appending solver history is
     a deliberate no-op unless the host injects an appender (see
     ``EvalReportingMixin._solver_stats_appender``).
     """

@@ -41,7 +41,7 @@ class TrainSpec:
     the field defaults below are the single source for those constants,
     which ``_run_trainer`` deliberately does not override. The host's
     ``trainer_factory`` converts it into its own trainer configuration;
-    training-core attaches no meaning to the values beyond constructing them.
+    crucible attaches no meaning to the values beyond constructing them.
     """
 
     model_dir: str
@@ -69,7 +69,7 @@ class Orchestrator:
     - Stats persistence (StatsManager)
 
     Every backend arrives through a required keyword-only factory seam
-    (training-core ships no storage, trainer, policies, or tracing).
+    (crucible ships no storage, trainer, policies, or tracing).
     Deliberately no defaults: base-class defaults are either impossible
     (EvalRunner has required kwargs) or silently degraded (ActorRunner
     would search zero paths for the actor binary), so a missing factory
