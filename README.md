@@ -109,16 +109,15 @@ clipping, network arch, …) stay host-side and never pass through here.
 
 ## Known issues
 
-On Windows, exactly 5 tests fail — the `TestActorRunnerRun` cases in
-`tests/test_actor_runner.py` that assert a successful run
-(`test_single_actor_success`, `test_episodes_split_with_remainder_to_first_actor`,
-`test_zero_episode_actors_not_spawned`, `test_mcts_simulations_follow_ramp_schedule`,
-`test_no_trace_id_leaves_env_unset`). The suite's fake actor binary is a POSIX
-shell script, which `subprocess.Popen` cannot execute on Windows
-(`[WinError 193]`), so `ActorRunner.run()` reports failure before those
-assertions can hold; the class's 3 failure-path tests pass incidentally. The
-tests moved as-is from Cartridge2, which showed the same 5 Windows-only reds,
-and pass on POSIX.
+None currently. The suite is green on both POSIX and Windows.
+
+(Previously, the 5 `TestActorRunnerRun` cases in `tests/test_actor_runner.py`
+that assert a successful run failed on Windows: the fake actor was a POSIX
+shell script, which `subprocess.Popen` cannot execute there (`[WinError 193]`).
+The fake actor's behavior now lives in a Python stub that the real
+`ActorRunner.run()` path spawns through a tiny per-OS launcher — a `.cmd` shim
+on Windows, a `#!/bin/sh` script on POSIX — so the subprocess coverage runs
+identically on both platforms.)
 
 ## Gate B — run-elsewhere checklist
 
@@ -138,9 +137,10 @@ on a machine with Docker + PostgreSQL + a built Rust actor:
   behavioral equivalence (timing fields will differ; counts, losses, eval
   records, and promotion decisions must not).
 
-**Delegated risks — what the local suites could NOT exercise** (all
-subprocess-run tests are Windows-red, and the composition test runs
-`episodes_per_iteration=0`, so zero actor processes ever spawn):
+**Delegated risks — what the local suites could NOT exercise** (the
+subprocess-run tests now pass cross-platform, but they drive a *fake* Python
+actor, not the real Rust binary; and the composition test runs
+`episodes_per_iteration=0`, so no real actor process ever spawns):
 
 1. Actor command construction (`ActorRunner._build_command`) against the
    real Rust actor's CLI.

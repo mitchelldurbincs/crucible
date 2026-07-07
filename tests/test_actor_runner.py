@@ -1,12 +1,14 @@
 """Tests for ActorRunner subprocess handling (via a fake actor executable).
 
-Known issue: the fake actor is a POSIX shell script, so on Windows
-subprocess.Popen cannot execute it ([WinError 193]) and the five
-TestActorRunnerRun tests asserting a successful run fail there; the three
-failure-path tests pass incidentally. Moved as-is from Cartridge2, which
-showed the same five Windows reds. See "Known issues" in the README.
+The fake actor's behavior lives in a Python stub (``fake_actor.py``) that the
+real ``ActorRunner.run()`` / ``_build_command`` path spawns through a tiny
+per-OS launcher, so the same subprocess coverage runs on both POSIX and
+Windows. (The launcher exists because ``subprocess.Popen`` cannot exec a bare
+Python file as ``cmd[0]``; a Windows ``.cmd`` / POSIX shebang script can.)
 """
 
+import os
+import sys
 import time
 
 import pytest
@@ -14,32 +16,74 @@ import pytest
 from crucible.orchestrator.actor_runner import ActorRunner
 from crucible.orchestrator.config import LoopConfig
 
+# Python stub that stands in for the real actor binary. It records its argv and
+# CARTRIDGE_TRACE_ID (one file per --actor-id under <tmp_path>/runs), echoes a
+# recognizable line, then exits (or sleeps, for the shutdown test). This is the
+# cross-platform replacement for the old ``#!/bin/sh`` script; behavior is
+# identical, including an empty env_<id> file when CARTRIDGE_TRACE_ID is unset.
+_FAKE_ACTOR_STUB = """\
+import os
+import sys
+import time
+
+RECORD_DIR = {record_dir!r}
+EXIT_CODE = {exit_code}
+SLEEP_SECS = {sleep_secs}
+
+actor_id = "unknown"
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "--actor-id" and i + 1 < len(args):
+        actor_id = args[i + 1]
+
+with open(os.path.join(RECORD_DIR, "args_" + actor_id), "w") as f:
+    f.write("\\n".join(args) + "\\n")
+with open(os.path.join(RECORD_DIR, "env_" + actor_id), "w") as f:
+    f.write(os.environ.get("CARTRIDGE_TRACE_ID", "") + "\\n")
+
+print("fake actor " + actor_id + " running", flush=True)
+
+if SLEEP_SECS:
+    time.sleep(SLEEP_SECS)
+sys.exit(EXIT_CODE)
+"""
+
 
 def make_fake_actor(tmp_path, exit_code=0, sleep_secs=0.0):
     """A stand-in actor executable that records its argv and env, then exits.
 
     Writes one file per --actor-id under <tmp_path>/runs: args_<id> holds the
     argv (one arg per line) and env_<id> holds CARTRIDGE_TRACE_ID.
+
+    Returns a launcher that ``subprocess.Popen`` can exec directly as cmd[0]:
+    a ``.cmd`` shim on Windows, a ``#!/bin/sh`` (chmod +x) script on POSIX.
+    Both just re-exec the shared ``fake_actor.py`` stub via ``sys.executable``,
+    forwarding the actor CLI flags ``_build_command`` appends, so the fix is
+    correct on both platforms rather than a Windows-only workaround.
     """
     record_dir = tmp_path / "runs"
     record_dir.mkdir(exist_ok=True)
-    script = tmp_path / "fake_actor.sh"
-    ending = f"exec sleep {sleep_secs}" if sleep_secs else f"exit {exit_code}"
-    script.write_text(
-        "#!/bin/sh\n"
-        "actor_id=unknown\n"
-        'prev=""\n'
-        'for a in "$@"; do\n'
-        '  if [ "$prev" = "--actor-id" ]; then actor_id="$a"; fi\n'
-        '  prev="$a"\n'
-        "done\n"
-        f'printf \'%s\\n\' "$@" > "{record_dir}/args_$actor_id"\n'
-        f'printf \'%s\\n\' "$CARTRIDGE_TRACE_ID" > "{record_dir}/env_$actor_id"\n'
-        'echo "fake actor $actor_id running"\n'
-        f"{ending}\n"
+
+    stub = tmp_path / "fake_actor.py"
+    stub.write_text(
+        _FAKE_ACTOR_STUB.format(
+            record_dir=str(record_dir),
+            exit_code=exit_code,
+            sleep_secs=sleep_secs,
+        )
     )
-    script.chmod(0o755)
-    return script, record_dir
+
+    python = sys.executable
+    if os.name == "nt":
+        launcher = tmp_path / "fake_actor.cmd"
+        # %* forwards every appended flag; @echo off keeps the shim silent so
+        # only the stub's own line reaches the runner's stdout stream.
+        launcher.write_text(f'@echo off\n"{python}" "{stub}" %*\n')
+    else:
+        launcher = tmp_path / "fake_actor"
+        launcher.write_text(f'#!/bin/sh\nexec "{python}" "{stub}" "$@"\n')
+        launcher.chmod(0o755)
+    return launcher, record_dir
 
 
 def make_actor_runner(tmp_path, num_actors=1, shutdown_check=None, **fake_kwargs):
