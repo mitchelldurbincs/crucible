@@ -96,6 +96,16 @@ Orchestrator(
 )
 ```
 
+## Logging note
+
+crucible emits everything through the `logging` module — including relayed
+actor-subprocess output and the W&B run URL, which used to go to raw
+`stdout` via `print()`. Actor output lands on the dedicated child logger
+`crucible.orchestrator.actor_runner.output` (line-prefixed with the actor
+id) so hosts can route or silence it independently. Anything that scraped
+stdout for `[actor-N] ...` lines or `[wandb] run_url=...` needs a logging
+handler instead.
+
 ## TrainSpec maintenance note
 
 `TrainSpec` is the orchestrator-controlled **14-field subset** of

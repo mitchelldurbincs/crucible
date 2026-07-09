@@ -161,6 +161,6 @@ def make_logger(
         logger.warning(f"wandb.init failed ({exc}); metrics will not be logged")
         return _NullLogger()
 
-    print(f"[wandb] run_url={getattr(run, 'url', None)}", flush=True)
+    logger.info(f"[wandb] run_url={getattr(run, 'url', None)}")
     logger.info(f"W&B startup: project={project!r} entity={entity!r} logger=active")
     return _ActiveLogger(run)
