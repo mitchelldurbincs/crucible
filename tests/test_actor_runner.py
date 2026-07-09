@@ -7,12 +7,14 @@ Windows. (The launcher exists because ``subprocess.Popen`` cannot exec a bare
 Python file as ``cmd[0]``; a Windows ``.cmd`` / POSIX shebang script can.)
 """
 
+import logging
 import os
 import sys
 import time
 
 import pytest
 
+from crucible.orchestrator import actor_runner as actor_runner_module
 from crucible.orchestrator.actor_runner import ActorRunner
 from crucible.orchestrator.config import LoopConfig
 
@@ -192,10 +194,15 @@ class TestBinaryCandidatesInjection:
 
 
 class TestActorRunnerRun:
-    def test_single_actor_success(self, tmp_path, capfd):
+    def test_single_actor_success(self, tmp_path, caplog):
         runner, record_dir = make_actor_runner(tmp_path)
 
-        success, elapsed = runner.run(num_episodes=5, iteration=1, trace_id="trace-abc")
+        with caplog.at_level(
+            logging.INFO, logger=actor_runner_module.output_logger.name
+        ):
+            success, elapsed = runner.run(
+                num_episodes=5, iteration=1, trace_id="trace-abc"
+            )
 
         assert success is True
         assert elapsed >= 0.0
@@ -209,9 +216,13 @@ class TestActorRunnerRun:
         # Trace context is forwarded through the subprocess environment.
         assert (record_dir / "env_actor-1").read_text().strip() == "trace-abc"
 
-        # Actor output is streamed to stdout with the actor-id prefix.
-        out, _ = capfd.readouterr()
-        assert "[actor-1] fake actor actor-1 running" in out
+        # Actor output is relayed to the dedicated output logger, prefixed
+        # with the actor id (hosts route/silence it via logging config).
+        assert any(
+            r.name == actor_runner_module.output_logger.name
+            and r.getMessage() == "[actor-1] fake actor actor-1 running"
+            for r in caplog.records
+        )
 
     def test_episodes_split_with_remainder_to_first_actor(self, tmp_path):
         runner, record_dir = make_actor_runner(tmp_path, num_actors=3)
@@ -266,6 +277,25 @@ class TestActorRunnerRun:
         success, _ = runner.run(num_episodes=4, iteration=1)
 
         assert success is False
+
+    def test_spawn_failure_logs_traceback_and_reports_failure(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        runner, _ = make_actor_runner(tmp_path)
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("spawn exploded")
+
+        monkeypatch.setattr(actor_runner_module.subprocess, "Popen", boom)
+
+        with caplog.at_level(logging.ERROR, logger=actor_runner_module.logger.name):
+            success, _ = runner.run(num_episodes=1, iteration=1)
+
+        assert success is False
+        # logger.exception attaches the full traceback, not just str(e).
+        assert "Actor(s) failed" in caplog.text
+        assert "Traceback" in caplog.text
+        assert "spawn exploded" in caplog.text
 
     def test_shutdown_terminates_running_actors(self, tmp_path):
         runner, _ = make_actor_runner(

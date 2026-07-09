@@ -16,6 +16,11 @@ from .config import LoopConfig
 
 logger = logging.getLogger(__name__)
 
+# Relayed actor stdout/stderr goes to a dedicated child logger so hosts can
+# route or silence the (potentially chatty) subprocess output independently
+# of the runner's own log lines.
+output_logger = logging.getLogger(__name__ + ".output")
+
 
 class _ActorProcess(NamedTuple):
     """A spawned actor subprocess plus its episode quota and log label."""
@@ -137,13 +142,13 @@ class ActorRunner:
 
     @staticmethod
     def _stream_output(proc: subprocess.Popen, actor_id: str) -> None:
-        """Relay one actor's combined stdout/stderr to our stdout, line-prefixed."""
+        """Relay one actor's combined stdout/stderr to output_logger, line-prefixed."""
         while True:
             line = proc.stdout.readline()
             if not line and proc.poll() is not None:
                 break
             if line:
-                print(f"[{actor_id}] {line.rstrip()}", flush=True)
+                output_logger.info(f"[{actor_id}] {line.rstrip()}")
 
     def run(
         self, num_episodes: int, iteration: int, trace_id: str | None = None
@@ -260,8 +265,8 @@ class ActorRunner:
                 logger.info(f"All {num_actors} actor(s) completed in {elapsed:.1f}s")
             return all_success, elapsed
 
-        except Exception as e:
-            logger.error(f"Actor(s) failed: {e}")
+        except Exception:
+            logger.exception("Actor(s) failed")
             # Clean up any running processes
             for actor in processes:
                 try:

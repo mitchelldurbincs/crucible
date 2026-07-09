@@ -13,6 +13,7 @@ avoiding the noise that comes from mixing data from many model generations.
 
 import logging
 import signal
+import threading
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -28,7 +29,24 @@ logger = logging.getLogger(__name__)
 
 # Restrict ``import *`` to the public API so the Cartridge2 composition-root
 # shim (from ...orchestrator import *) does not leak this module's imports.
-__all__ = ["Orchestrator", "TrainSpec"]
+__all__ = ["EXPECTED_TRAIN_METRIC_KEYS", "Orchestrator", "TrainSpec"]
+
+# The per-step metrics-payload contract between the host trainer and
+# ``TrainSpec.metrics_hook``: payload key -> W&B metric name. Keys absent
+# from a payload are skipped (with a once-per-run warning each), never a
+# KeyError. ``grad_norm`` is optional by design: Cartridge2's trainer emits
+# it only on gradient-clipping steps, so its absence is expected and draws
+# no warning.
+EXPECTED_TRAIN_METRIC_KEYS: dict[str, str] = {
+    "total_loss": "train/total_loss",
+    "value_loss": "train/value_loss",
+    "policy_loss": "train/policy_loss",
+    "learning_rate": "train/lr",
+    "samples_seen": "train/samples_seen",
+}
+_OPTIONAL_TRAIN_METRIC_KEYS: dict[str, str] = {
+    "grad_norm": "train/grad_norm",
+}
 
 
 @dataclass
@@ -57,6 +75,10 @@ class TrainSpec:
     eval_interval: int = 0  # Disable trainer's built-in eval, we do it ourselves
     lr_total_steps: int = 0  # Continuous LR decay across iterations (0 = total_steps)
     shutdown_check: Callable[[], bool] | None = None
+    # Called by the host trainer once per step as ``metrics_hook(payload, step)``.
+    # The payload keys the orchestrator's hook forwards to W&B are listed in
+    # EXPECTED_TRAIN_METRIC_KEYS (plus optional ``grad_norm``); missing keys
+    # are skipped with a once-per-run warning, extra keys are ignored.
     metrics_hook: Callable[[dict, int], None] | None = None
 
 
@@ -75,6 +97,13 @@ class Orchestrator:
     would search zero paths for the actor binary), so a missing factory
     fails loudly at construction. Cartridge2's composition root
     (trainer.orchestrator) binds its concrete pieces.
+
+    By default the constructor installs SIGINT/SIGTERM handlers for
+    graceful shutdown (skipped with a warning off the main thread, where
+    ``signal.signal`` would raise). Hosts that manage their own signals
+    pass ``install_signal_handlers=False`` and call :meth:`request_shutdown`
+    themselves; the loop then stops at the next phase boundary exactly as
+    it would on SIGINT.
     """
 
     def __init__(
@@ -86,6 +115,7 @@ class Orchestrator:
         actor_runner_factory: Callable[..., ActorRunnerLike],
         eval_runner_factory: Callable[..., EvalRunnerLike],
         trace_starter: Callable[[], str],
+        install_signal_handlers: bool = True,
     ):
         """Initialize the orchestrator.
 
@@ -110,11 +140,17 @@ class Orchestrator:
                 id, which is logged and forwarded to the actor phase.
                 Replaces Cartridge2's ``generate_trace_id`` +
                 ``set_trace_context``.
+            install_signal_handlers: Install SIGINT/SIGTERM handlers for
+                graceful shutdown (the historical behavior, and the
+                default). Pass False when the host process owns signal
+                handling; trigger shutdown via :meth:`request_shutdown`
+                instead.
         """
         self.config = config
         self._shutdown_requested = False
         self._trainer_factory = trainer_factory
         self._trace_starter = trace_starter
+        self._warned_missing_metric_keys: set[str] = set()
 
         # Initialize shared replay buffer connection (reused across iterations)
         self._replay_buffer = replay_buffer_factory()
@@ -129,9 +165,18 @@ class Orchestrator:
         self.iteration_history: list[IterationStats] = []
         self.eval_history: list[dict] = []
 
-        # Set up signal handlers for graceful shutdown
-        signal.signal(signal.SIGINT, self._signal_handler)
-        signal.signal(signal.SIGTERM, self._signal_handler)
+        # Set up signal handlers for graceful shutdown. signal.signal only
+        # works on the main thread, so off it we skip rather than raise --
+        # request_shutdown() remains available either way.
+        if install_signal_handlers:
+            if threading.current_thread() is threading.main_thread():
+                signal.signal(signal.SIGINT, self._signal_handler)
+                signal.signal(signal.SIGTERM, self._signal_handler)
+            else:
+                logger.warning(
+                    "Not on the main thread; skipping SIGINT/SIGTERM handler "
+                    "installation (use request_shutdown() to stop the loop)"
+                )
 
         # Auto-resume from previous state if start_iteration is default (1)
         self._auto_resume_if_needed()
@@ -152,23 +197,45 @@ class Orchestrator:
         logger.warning(f"Received signal {signum}, requesting shutdown...")
         self._shutdown_requested = True
 
+    def request_shutdown(self) -> None:
+        """Request a graceful stop at the next phase boundary.
+
+        The public equivalent of receiving SIGINT/SIGTERM, for hosts that
+        construct the orchestrator with ``install_signal_handlers=False``
+        (or run it off the main thread) and manage shutdown themselves.
+        Idempotent and safe to call from any thread.
+        """
+        logger.warning("Shutdown requested via request_shutdown()")
+        self._shutdown_requested = True
+
     def _run_config_dict(self) -> dict:
         """LoopConfig as a JSON-friendly dict for the W&B run config."""
         raw = asdict(self.config)
         return {k: str(v) if isinstance(v, Path) else v for k, v in raw.items()}
 
     def _train_metrics_hook(self, payload: dict, step: int) -> None:
-        """Forward trainer per-step metrics to W&B under the train/ prefix."""
-        metrics = {
-            "train/total_loss": payload["total_loss"],
-            "train/value_loss": payload["value_loss"],
-            "train/policy_loss": payload["policy_loss"],
-            "train/lr": payload["learning_rate"],
-            "train/samples_seen": payload["samples_seen"],
-        }
-        if "grad_norm" in payload:
-            metrics["train/grad_norm"] = payload["grad_norm"]
-        self.wandb_logger.log(metrics, step=step)
+        """Forward trainer per-step metrics to W&B under the train/ prefix.
+
+        Tolerant of payload drift: keys from EXPECTED_TRAIN_METRIC_KEYS
+        that the host trainer omits are skipped with a once-per-run warning
+        each (never a KeyError), optional keys are skipped silently, and an
+        empty result logs nothing.
+        """
+        metrics = {}
+        for key, wandb_key in EXPECTED_TRAIN_METRIC_KEYS.items():
+            if key in payload:
+                metrics[wandb_key] = payload[key]
+            elif key not in self._warned_missing_metric_keys:
+                self._warned_missing_metric_keys.add(key)
+                logger.warning(
+                    f"Trainer metrics payload missing expected key {key!r}; "
+                    "skipping it for the rest of the run"
+                )
+        for key, wandb_key in _OPTIONAL_TRAIN_METRIC_KEYS.items():
+            if key in payload:
+                metrics[wandb_key] = payload[key]
+        if metrics:
+            self.wandb_logger.log(metrics, step=step)
 
     def _auto_resume_if_needed(self) -> None:
         """Auto-resume from previous state if start_iteration is default (1)."""
@@ -246,8 +313,8 @@ class Orchestrator:
             )
             return True, elapsed
 
-        except Exception as e:
-            logger.error(f"Trainer failed: {e}")
+        except Exception:
+            logger.exception("Trainer failed")
             return False, time.time() - start_time
 
     def run_iteration(self, iteration: int) -> IterationStats | None:

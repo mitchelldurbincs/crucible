@@ -12,6 +12,9 @@ fakes.
 """
 
 import json
+import logging
+import signal
+import threading
 from types import SimpleNamespace
 
 from crucible.orchestrator import orchestrator as orchestrator_module
@@ -108,6 +111,7 @@ def make_orchestrator(
     actor_runner_factory=None,
     eval_runner_factory=None,
     trace_starter=None,
+    install_signal_handlers=True,
     **config_overrides,
 ):
     """Construct an Orchestrator on fake seams, each overridable per test."""
@@ -127,6 +131,7 @@ def make_orchestrator(
         actor_runner_factory=actor_runner_factory or FakeActorRunner,
         eval_runner_factory=eval_runner_factory or FakeEvalRunner,
         trace_starter=trace_starter or (lambda: "trace-fixed"),
+        install_signal_handlers=install_signal_handlers,
     )
     return orchestrator, recorder
 
@@ -422,6 +427,136 @@ class TestSeamWiring:
         assert actor.run_calls == [(7, 1, "trace-1"), (7, 2, "trace-2")]
 
 
+class TestShutdownControls:
+    def test_default_installs_sigint_and_sigterm_handlers(self, tmp_path, monkeypatch):
+        installed = []
+        monkeypatch.setattr(
+            orchestrator_module.signal,
+            "signal",
+            lambda signum, handler: installed.append((signum, handler)),
+        )
+
+        orchestrator, _ = make_orchestrator(tmp_path, monkeypatch)
+
+        assert [signum for signum, _ in installed] == [signal.SIGINT, signal.SIGTERM]
+        assert all(handler == orchestrator._signal_handler for _, handler in installed)
+
+    def test_opt_out_installs_no_handlers(self, tmp_path, monkeypatch):
+        installed = []
+        monkeypatch.setattr(
+            orchestrator_module.signal,
+            "signal",
+            lambda signum, handler: installed.append(signum),
+        )
+
+        make_orchestrator(tmp_path, monkeypatch, install_signal_handlers=False)
+
+        assert installed == []
+
+    def test_off_main_thread_construction_skips_handlers(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        # signal.signal raises ValueError off the main thread; construction
+        # must skip installation with a warning instead of propagating it.
+        results = {}
+
+        def construct():
+            try:
+                results["orchestrator"], _ = make_orchestrator(tmp_path, monkeypatch)
+            except Exception as e:  # pragma: no cover - failure path
+                results["error"] = e
+
+        with caplog.at_level(logging.WARNING, logger=orchestrator_module.__name__):
+            thread = threading.Thread(target=construct)
+            thread.start()
+            thread.join()
+
+        assert "error" not in results
+        assert "skipping SIGINT/SIGTERM handler installation" in caplog.text
+
+    def test_request_shutdown_stops_run_before_first_iteration(
+        self, tmp_path, monkeypatch
+    ):
+        actors = []
+
+        def actor_factory(config, shutdown_check=None):
+            actors.append(FakeActorRunner(config, shutdown_check))
+            return actors[-1]
+
+        orchestrator, recorder = make_orchestrator(
+            tmp_path,
+            monkeypatch,
+            iterations=3,
+            actor_runner_factory=actor_factory,
+            install_signal_handlers=False,
+        )
+
+        orchestrator.request_shutdown()
+        orchestrator.run()
+
+        (actor,) = actors
+        assert actor.run_calls == []
+        assert orchestrator.iteration_history == []
+        assert recorder.finish_calls == 1  # W&B still closed out cleanly
+
+
+class TestTrainMetricsHook:
+    def test_partial_payload_forwards_present_keys_and_warns_once_per_key(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        orchestrator, recorder = make_orchestrator(tmp_path, monkeypatch)
+        payload = {"total_loss": 1.5, "samples_seen": 64}  # 3 expected keys missing
+
+        with caplog.at_level(logging.WARNING, logger=orchestrator_module.__name__):
+            orchestrator._train_metrics_hook(payload, 10)
+            orchestrator._train_metrics_hook(payload, 20)
+
+        assert recorder.logged == [
+            ({"train/total_loss": 1.5, "train/samples_seen": 64}, 10),
+            ({"train/total_loss": 1.5, "train/samples_seen": 64}, 20),
+        ]
+        # One warning per missing expected key for the whole run, not per step.
+        warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if "missing expected key" in r.getMessage()
+        ]
+        assert sorted(w.split("'")[1] for w in warnings) == [
+            "learning_rate",
+            "policy_loss",
+            "value_loss",
+        ]
+
+    def test_foreign_payload_logs_nothing(self, tmp_path, monkeypatch):
+        orchestrator, recorder = make_orchestrator(tmp_path, monkeypatch)
+
+        orchestrator._train_metrics_hook({"unrelated": 1.0}, 5)
+        orchestrator._train_metrics_hook({}, 6)
+
+        assert recorder.logged == []
+
+    def test_missing_grad_norm_is_silently_optional(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        orchestrator, recorder = make_orchestrator(tmp_path, monkeypatch)
+        payload = {
+            "total_loss": 1.5,
+            "value_loss": 0.5,
+            "policy_loss": 1.0,
+            "learning_rate": 0.001,
+            "samples_seen": 1024,
+        }
+
+        with caplog.at_level(logging.WARNING, logger=orchestrator_module.__name__):
+            orchestrator._train_metrics_hook(payload, 10)
+
+        (logged,) = recorder.logged
+        assert "train/grad_norm" not in logged[0]
+        assert not [
+            r for r in caplog.records if "missing expected key" in r.getMessage()
+        ]
+
+
 class TestIterationFlow:
     def test_one_iteration_runs_and_persists_loop_stats(self, tmp_path, monkeypatch):
         orchestrator, recorder = make_orchestrator(
@@ -471,6 +606,25 @@ class TestIterationFlow:
         with open(orchestrator.config.eval_stats_path) as f:
             evals = json.load(f)
         assert evals["evaluations"] == [{"iteration": 1, "vs_best_win_rate": 0.6}]
+
+    def test_trainer_failure_logs_traceback_and_aborts_iteration(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        def exploding_trainer_factory(spec):
+            raise RuntimeError("trainer exploded")
+
+        orchestrator, _ = make_orchestrator(
+            tmp_path, monkeypatch, trainer_factory=exploding_trainer_factory
+        )
+
+        with caplog.at_level(logging.ERROR, logger=orchestrator_module.__name__):
+            stats = orchestrator.run_iteration(1)
+
+        assert stats is None
+        # logger.exception attaches the full traceback, not just str(e).
+        assert "Trainer failed" in caplog.text
+        assert "Traceback" in caplog.text
+        assert "trainer exploded" in caplog.text
 
     def test_actor_failure_aborts_iteration_without_stats(self, tmp_path, monkeypatch):
         class FailingActorRunner(FakeActorRunner):
