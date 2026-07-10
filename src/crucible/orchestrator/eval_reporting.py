@@ -8,9 +8,13 @@ defined there (``self.config``, ``self.best_model_iteration``,
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from ..protocols import SolverEvalResultsLike
+from .config import LoopConfig
+
+if TYPE_CHECKING:
+    from ..wandb_logger import WandbLogger
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +30,12 @@ def _noop_solver_stats_appender(entry: dict, output_path: Path) -> None:
 
 class EvalReportingMixin:
     """Eval-history record assembly, solver history, and W&B logging."""
+
+    # The attribute surface the host class must provide (EvalRunner does;
+    # the tests' ReportingHost pins it). Annotations only -- no values.
+    config: LoopConfig
+    best_model_iteration: int | None
+    wandb_logger: "WandbLogger | None"
 
     # Injection seam for persisting per-iteration solver results, called as
     # ``appender(entry, output_path)``. Wrapped in staticmethod so the

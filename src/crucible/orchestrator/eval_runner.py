@@ -5,6 +5,7 @@ This module handles running evaluations and managing the "gatekeeper" best model
 
 import logging
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from ..protocols import (
@@ -96,21 +97,24 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
             and not self._solver_disabled
         )
 
-    def _run_solver_eval(self, model_path, game_config) -> SolverEvalResultsLike | None:
+    def _run_solver_eval(
+        self, model_path: Path, game_config: GameConfigLike
+    ) -> SolverEvalResultsLike | None:
         """Score the candidate model's moves against the perfect solver.
 
         Fail-soft: any solver problem (solver backend missing, calibration
         or desync failure) logs a warning and disables solver eval for the
         rest of the run — training must never crash over metrics.
         """
-        if not self._solver_enabled():
+        solver = self._solver
+        if solver is None or not self._solver_enabled():
             return None
 
         try:
             if self._solver_scorer is None:
-                self._solver_scorer = self._solver.make_scorer()
+                self._solver_scorer = solver.make_scorer()
             model = self._policy_loader(str(model_path), 0.0)
-            results = self._solver.evaluate(
+            results = solver.evaluate(
                 model=model,
                 opponent=self._baseline_policy_factory(),
                 scorer=self._solver_scorer,
@@ -139,8 +143,8 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
     def _evaluate_vs_best(
         self,
         iteration: int,
-        current_policy,
-        game_config,
+        current_policy: PolicyLike,
+        game_config: GameConfigLike,
         candidate_solver_rate: float | None,
         promotion_metric: str,
     ) -> tuple[float, float, bool]:
@@ -216,7 +220,7 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
         return vs_best_win_rate, vs_best_draw_rate, promote
 
     def _evaluate_vs_random(
-        self, current_policy, game_config
+        self, current_policy: PolicyLike, game_config: GameConfigLike
     ) -> tuple[float | None, float | None]:
         """Evaluate the candidate against the random baseline, if enabled.
 

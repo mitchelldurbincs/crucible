@@ -12,6 +12,8 @@ from datetime import datetime
 from pathlib import Path
 
 from ..atomic_io import atomic_copy, atomic_write
+from ..protocols import GameConfigLike, SolverEvalResultsLike
+from .config import LoopConfig
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +70,25 @@ def should_promote(
 
 class PromotionMixin:
     """Best-model tracking and promotion bookkeeping for ``EvalRunner``."""
+
+    # The attribute surface the host class must provide (EvalRunner does;
+    # the tests' PromotionHost pins it). Annotations only -- no values, so
+    # nothing here shadows the host's instance attributes.
+    config: LoopConfig
+    best_model_iteration: int | None
+    best_solver_rate: float | None
+    _solver_disabled: bool
+    _promotion_fallback_warned: bool
+
+    def _solver_enabled(self) -> bool:
+        """Provided by the host class (see ``EvalRunner._solver_enabled``)."""
+        raise NotImplementedError
+
+    def _run_solver_eval(
+        self, model_path: Path, game_config: GameConfigLike
+    ) -> SolverEvalResultsLike | None:
+        """Provided by the host class (see ``EvalRunner._run_solver_eval``)."""
+        raise NotImplementedError
 
     def _load_best_model_info(self) -> None:
         """Load best model info from disk if it exists.
@@ -159,7 +180,7 @@ class PromotionMixin:
             return "win_rate"
         return metric
 
-    def _ensure_best_solver_rate(self, game_config) -> float | None:
+    def _ensure_best_solver_rate(self, game_config: GameConfigLike) -> float | None:
         """Backfill the best model's solver rate for legacy best_model.json.
 
         Evaluates best.onnx once with the same scorer, seed, and game count

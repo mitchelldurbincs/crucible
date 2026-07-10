@@ -122,7 +122,10 @@ clipping, network arch, …) stay host-side and never pass through here.
 
 ## Known issues
 
-None currently. The suite is green on both POSIX and Windows.
+None currently. The suite is green on both POSIX and Windows, enforced by
+CI (`.github/workflows/ci.yml`: ruff, black, mypy, and pytest on
+{ubuntu, windows} × {3.10, 3.13}). The package's `py.typed` promise is
+backed by a near-strict mypy gate over `src/crucible`.
 
 (Previously, the 5 `TestActorRunnerRun` cases in `tests/test_actor_runner.py`
 that assert a successful run failed on Windows: the fake actor was a POSIX

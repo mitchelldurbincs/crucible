@@ -178,6 +178,7 @@ class ActorRunner:
     @staticmethod
     def _stream_output(proc: subprocess.Popen, actor_id: str) -> None:
         """Relay one actor's combined stdout/stderr to output_logger, line-prefixed."""
+        assert proc.stdout is not None  # spawned with stdout=PIPE
         while True:
             line = proc.stdout.readline()
             if not line and proc.poll() is not None:

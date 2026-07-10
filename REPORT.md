@@ -120,3 +120,17 @@ Concrete defects or risks, most significant first:
 This is a small, disciplined, well-above-average codebase. The architecture (protocol-defined seams, required factories, fail-soft periphery) fits its purpose as an extracted core precisely, and the test suite is the standout: it pins interface *shape*, not just behavior, and covers failure paths most projects skip. The documentation is unusually candid about what is and isn't proven.
 
 The main improvement themes are (a) **finish the atomicity story** — the repo ships the atomic-IO tools; the stats/promotion writes should use them; (b) **harden process shutdown** with a `kill()` escalation and a failure budget for repeated phase failures; (c) **decide how general the core really is** — either scrub the Cartridge2-specific constants behind seams before consumer #2 arrives, or document them as intentional; and (d) **stand up CI and a type-checking gate** so the `py.typed` promise and the "static enforcement" claims are backed by automation.
+
+---
+
+## Remediation (2026-07-10)
+
+Themes (a), (b), and (d) were implemented on this branch after the review; theme (c) was deliberately deferred.
+
+- **Potential issues #1 and #2 (non-atomic writes)** — all loop-owned persistence now goes through `atomic_io`: `loop_stats.json`, `eval_stats.json`, `stats.json` (replacing its hand-rolled fixed-name temp), `best_model.json`, and the `best.onnx` promotion copy. `atomic_write` was hardened into a drop-in for `open(path, "w")`: umask-default permissions instead of `mkstemp`'s 0600, a `.tmp` temp suffix that stays out of `*.json` globs, and a callback type (`Callable[[str], object]`) that accepts value-returning lambdas.
+- **Potential issue #3 (no kill escalation)** — `ActorRunner._terminate_all` now terminates all actors in parallel and escalates to `kill()` (with a reaping wait) for any that ignore SIGTERM, from both the shutdown path and exception cleanup.
+- **Potential issue #4 (failure spin-through)** — new `LoopConfig.max_consecutive_failures` (default 3; 0 restores the old behavior) aborts `run()` on systematic failure; shutdown-triggered aborts are not counted.
+- **Potential issue #7 (buffer close not in `finally`)** — the replay buffer now closes in `run()`'s `finally` (an iteration that *raised* previously leaked it entirely), and the SIGINT/SIGTERM handlers captured at construction are restored there as well — the surgical portion of code smell #3; the constructor redesign itself stays deferred until consumer #2 forces an API revision.
+- **Potential issue #9 and the type-gate half of smell #2** — `.github/workflows/ci.yml` now runs ruff, black, mypy, and pytest on {ubuntu, windows} × {3.10, 3.13}; a near-strict mypy configuration (strict minus `disallow_any_generics`) gates `src/crucible`, and the mixins' host contracts are explicit checked annotations (bare attribute annotations plus `NotImplementedError` method stubs) instead of docstring-only conventions.
+
+Still open: Cartridge2-specific residue (smell #1), the log-only bugs (#5, #6), the first-promotion 100% win-rate stat (#8), and the `_stream_output` edge case (#10).
