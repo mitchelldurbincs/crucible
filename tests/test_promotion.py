@@ -6,7 +6,11 @@ surface the mixin documents (in Cartridge2 that host is ``EvalRunner``).
 """
 
 import json
+from pathlib import Path
 
+import pytest
+
+from crucible import atomic_io as atomic_io_module
 from crucible.orchestrator.config import LoopConfig
 from crucible.orchestrator.promotion import PromotionMixin, should_promote
 
@@ -139,3 +143,30 @@ class TestBestModelInfo:
 
         assert reloaded.best_model_iteration == 5
         assert reloaded.best_solver_rate is None
+
+    def test_failed_promotion_copy_leaves_best_model_untouched(
+        self, tmp_path, monkeypatch
+    ):
+        # promote_to_best goes through atomic_copy: a crash mid-copy must
+        # never leave a partial best.onnx for later gatekeeper evals to load.
+        host = make_host(tmp_path)
+        (host.config.models_dir / "latest.onnx").write_bytes(b"new model")
+        host.config.best_model_path.write_bytes(b"old best")
+
+        def partial_copy(src, dst):
+            Path(dst).write_bytes(b"partial garbage")
+            raise OSError("disk full")
+
+        monkeypatch.setattr(atomic_io_module.shutil, "copy2", partial_copy)
+
+        with pytest.raises(OSError, match="disk full"):
+            host.promote_to_best(9, 0.9)
+
+        assert host.config.best_model_path.read_bytes() == b"old best"
+        assert {p.name for p in host.config.models_dir.iterdir()} == {
+            "latest.onnx",
+            "best.onnx",
+        }
+        # State and info file untouched: the promotion never happened.
+        assert host.best_model_iteration is None
+        assert not host.config.best_model_info_path.exists()

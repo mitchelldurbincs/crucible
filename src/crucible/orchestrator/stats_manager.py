@@ -9,7 +9,9 @@ This module handles saving and loading of training statistics including:
 import json
 import logging
 import time
+from pathlib import Path
 
+from ..atomic_io import atomic_write
 from .config import IterationStats, LoopConfig
 
 logger = logging.getLogger(__name__)
@@ -51,13 +53,19 @@ class StatsManager:
             ],
         }
 
-        with open(self.config.loop_stats_path, "w") as f:
-            json.dump(stats, f, indent=2)
+        atomic_write(
+            self.config.loop_stats_path,
+            lambda tmp: Path(tmp).write_text(json.dumps(stats, indent=2)),
+        )
 
     def save_eval_stats(self, eval_history: list[dict]) -> None:
         """Save evaluation history to eval_stats.json."""
-        with open(self.config.eval_stats_path, "w") as f:
-            json.dump({"evaluations": eval_history}, f, indent=2)
+        atomic_write(
+            self.config.eval_stats_path,
+            lambda tmp: Path(tmp).write_text(
+                json.dumps({"evaluations": eval_history}, indent=2)
+            ),
+        )
 
     def _format_eval_for_frontend(self, record: dict) -> dict:
         """Convert one eval-history record to the shape the frontend expects."""
@@ -117,10 +125,10 @@ class StatsManager:
                 }
 
             # Write back atomically
-            temp_path = self.config.stats_path.with_suffix(".json.tmp")
-            with open(temp_path, "w") as f:
-                json.dump(stats_data, f, indent=2)
-            temp_path.replace(self.config.stats_path)
+            atomic_write(
+                self.config.stats_path,
+                lambda tmp: Path(tmp).write_text(json.dumps(stats_data, indent=2)),
+            )
 
             logger.debug(
                 f"Updated stats.json with {len(formatted_history)} eval records"

@@ -5,6 +5,7 @@ Written TDD-first against the public surface of Cartridge2's
 was copied into crucible.
 """
 
+import os
 from pathlib import Path
 
 import pytest
@@ -73,6 +74,30 @@ class TestAtomicWrite:
             atomic_write(dest, write)
         assert not dest.exists()
         assert entries(tmp_path) == set()
+
+    def test_in_flight_temp_does_not_match_dest_glob(self, tmp_path):
+        # A frontend scanning data_dir/*.json must never see a partial temp.
+        dest = tmp_path / "out.json"
+
+        def write(temp: str) -> None:
+            assert not temp.endswith(".json")
+            assert temp.endswith(".tmp")
+            Path(temp).write_text("{}")
+
+        atomic_write(dest, write)
+        assert dest.read_text() == "{}"
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+    def test_written_file_gets_umask_default_mode_like_open(self, tmp_path):
+        # mkstemp creates 0600; the rename must not carry that restrictive
+        # mode onto dest, or a frontend running as another user loses access.
+        dest = tmp_path / "out.json"
+        umask = os.umask(0)
+        os.umask(umask)
+
+        atomic_write(dest, lambda temp: Path(temp).write_text("{}"))
+
+        assert dest.stat().st_mode & 0o777 == 0o666 & ~umask
 
 
 class TestAtomicCopy:

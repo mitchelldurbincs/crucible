@@ -8,8 +8,10 @@ there (``self.config``, ``self.best_solver_rate``, ``self._solver_enabled``,
 
 import json
 import logging
-import shutil
 from datetime import datetime
+from pathlib import Path
+
+from ..atomic_io import atomic_copy, atomic_write
 
 logger = logging.getLogger(__name__)
 
@@ -102,8 +104,10 @@ class PromotionMixin:
             "promotion_metric": metric,
             "timestamp": datetime.now().isoformat(),
         }
-        with open(self.config.best_model_info_path, "w") as f:
-            json.dump(data, f, indent=2)
+        atomic_write(
+            self.config.best_model_info_path,
+            lambda tmp: Path(tmp).write_text(json.dumps(data, indent=2)),
+        )
 
     def promote_to_best(
         self,
@@ -127,7 +131,7 @@ class PromotionMixin:
             logger.warning("Cannot promote: latest.onnx not found")
             return
 
-        shutil.copy(current_path, self.config.best_model_path)
+        atomic_copy(current_path, self.config.best_model_path)
         self.best_model_iteration = iteration
         self.best_solver_rate = solver_rate
         self._save_best_model_info(iteration, win_rate, solver_rate, metric)
@@ -181,8 +185,10 @@ class PromotionMixin:
             except Exception:
                 data = {}
         data["solver_value_optimal_rate"] = self.best_solver_rate
-        with open(self.config.best_model_info_path, "w") as f:
-            json.dump(data, f, indent=2)
+        atomic_write(
+            self.config.best_model_info_path,
+            lambda tmp: Path(tmp).write_text(json.dumps(data, indent=2)),
+        )
         logger.info(
             f"Best model solver value-optimal rate: {self.best_solver_rate:.1%}"
         )

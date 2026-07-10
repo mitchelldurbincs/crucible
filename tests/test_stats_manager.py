@@ -129,3 +129,53 @@ class TestStatsManager:
         manager.update_stats_with_eval([], best_iteration=1)
 
         assert not manager.config.stats_path.exists()
+
+
+class TestCrashSafety:
+    """Failed saves must leave the previous file intact and no stray temps.
+
+    These files are what auto-resume (and the frontend) read; a crash
+    mid-write previously truncated them, silently restarting training from
+    iteration 1. All saves now go through atomic_io.atomic_write.
+    """
+
+    def _entries(self, tmp_path):
+        return {p.name for p in tmp_path.iterdir()}
+
+    def test_failed_loop_stats_save_keeps_previous_content(self, tmp_path):
+        manager = StatsManager(LoopConfig(data_dir=tmp_path))
+        manager.save_loop_stats([make_iteration_stats(1)])
+        before = manager.config.loop_stats_path.read_text()
+
+        bad = make_iteration_stats(2)
+        bad.timestamp = object()  # unserializable -> the write callback raises
+
+        with pytest.raises(TypeError):
+            manager.save_loop_stats([make_iteration_stats(1), bad])
+
+        assert manager.config.loop_stats_path.read_text() == before
+        assert self._entries(tmp_path) == {"loop_stats.json"}
+
+    def test_failed_eval_stats_save_keeps_previous_content(self, tmp_path):
+        manager = StatsManager(LoopConfig(data_dir=tmp_path))
+        manager.save_eval_stats([{"iteration": 1}])
+        before = manager.config.eval_stats_path.read_text()
+
+        with pytest.raises(TypeError):
+            manager.save_eval_stats([{"iteration": object()}])
+
+        assert manager.config.eval_stats_path.read_text() == before
+        assert self._entries(tmp_path) == {"eval_stats.json"}
+
+    def test_failed_frontend_update_keeps_existing_stats(self, tmp_path):
+        # update_stats_with_eval is fail-soft: the failure is logged, the
+        # existing stats.json survives byte-for-byte, and no temp remains.
+        manager = StatsManager(LoopConfig(data_dir=tmp_path))
+        manager.config.stats_path.write_text(json.dumps({"policy_loss": 1.2}))
+
+        manager.update_stats_with_eval(
+            [{"iteration": 1, "games": object()}], best_iteration=None
+        )
+
+        assert json.loads(manager.config.stats_path.read_text()) == {"policy_loss": 1.2}
+        assert self._entries(tmp_path) == {"stats.json"}

@@ -35,10 +35,13 @@ runtime-checkable Protocols) together with the `PROTOCOL_MEMBERS` registry
 in `tests/test_protocols.py`, which pins every Protocol's exact member set
 — a seam change that isn't reflected there fails the suite.
 
-The package also ships `atomic_io` and `backoff` as standalone utilities.
-The orchestrator loop itself does **not** call them — they moved here
-because Cartridge2's checkpoint/storage code consumes them; a consumer
-wires them in only if it wants them.
+The package also ships `atomic_io` and `backoff` as standalone utilities
+(they moved here because Cartridge2's checkpoint/storage code consumes
+them). The loop itself now uses `atomic_io` for everything it persists:
+the stats files (`loop_stats.json`, `eval_stats.json`, `stats.json`,
+`best_model.json`) and the `best.onnx` promotion copy all go through
+write-to-temp-then-rename, so a crash mid-write can no longer corrupt
+resume state or the best model. `backoff` remains host-facing only.
 
 ## Wiring example (Cartridge2, the reference consumer)
 
