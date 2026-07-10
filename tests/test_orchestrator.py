@@ -474,6 +474,40 @@ class TestShutdownControls:
         assert "error" not in results
         assert "skipping SIGINT/SIGTERM handler installation" in caplog.text
 
+    def test_replay_buffer_closed_when_iteration_raises(self, tmp_path, monkeypatch):
+        # close() lives in run()'s finally: a crashing iteration must not
+        # leak the shared buffer connection (it used to sit after the try).
+        buffer = FakeReplayBuffer()
+        orchestrator, _ = make_orchestrator(
+            tmp_path, monkeypatch, iterations=1, replay_buffer_factory=lambda: buffer
+        )
+
+        def boom(iteration):
+            raise RuntimeError("iteration exploded")
+
+        monkeypatch.setattr(orchestrator, "run_iteration", boom)
+
+        try:
+            orchestrator.run()
+        except RuntimeError:
+            pass
+
+        assert buffer.close_calls == 1
+
+    def test_run_restores_previous_signal_handlers(self, tmp_path, monkeypatch):
+        before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+
+        orchestrator, _ = make_orchestrator(tmp_path, monkeypatch, iterations=0)
+        # Installed for the duration of the run...
+        assert signal.getsignal(signal.SIGINT) == orchestrator._signal_handler
+
+        orchestrator.run()
+
+        # ...and handed back afterwards, so the host process is not left
+        # with handlers bound to a finished orchestrator.
+        for sig, handler in before.items():
+            assert signal.getsignal(sig) is handler
+
     def test_request_shutdown_stops_run_before_first_iteration(
         self, tmp_path, monkeypatch
     ):
@@ -498,6 +532,117 @@ class TestShutdownControls:
         assert actor.run_calls == []
         assert orchestrator.iteration_history == []
         assert recorder.finish_calls == 1  # W&B still closed out cleanly
+
+
+class TestFailureBudget:
+    """max_consecutive_failures aborts a systematically failing loop."""
+
+    class FailingActorRunner(FakeActorRunner):
+        def run(self, num_episodes, iteration, trace_id=None):
+            super().run(num_episodes, iteration, trace_id)
+            return False, 0.1
+
+    def _failing_factory(self, actors):
+        def factory(config, shutdown_check=None):
+            actors.append(self.FailingActorRunner(config, shutdown_check))
+            return actors[-1]
+
+        return factory
+
+    def test_aborts_after_max_consecutive_failures(self, tmp_path, monkeypatch, caplog):
+        actors = []
+        orchestrator, recorder = make_orchestrator(
+            tmp_path,
+            monkeypatch,
+            iterations=10,
+            actor_runner_factory=self._failing_factory(actors),
+        )
+
+        with caplog.at_level(logging.ERROR, logger=orchestrator_module.__name__):
+            orchestrator.run()
+
+        (actor,) = actors
+        assert len(actor.run_calls) == 3  # default budget, not all 10 iterations
+        assert orchestrator.iteration_history == []
+        assert "max_consecutive_failures=3" in caplog.text
+        assert recorder.finish_calls == 1  # resources still released
+
+    def test_success_resets_failure_counter(self, tmp_path, monkeypatch):
+        class FlakyActorRunner(FakeActorRunner):
+            # fail, fail, succeed, repeating: never 3 failures in a row.
+            def run(self, num_episodes, iteration, trace_id=None):
+                super().run(num_episodes, iteration, trace_id)
+                return len(self.run_calls) % 3 == 0, 0.1
+
+        actors = []
+
+        def factory(config, shutdown_check=None):
+            actors.append(FlakyActorRunner(config, shutdown_check))
+            return actors[-1]
+
+        orchestrator, _ = make_orchestrator(
+            tmp_path,
+            monkeypatch,
+            iterations=6,
+            actor_runner_factory=factory,
+            eval_interval=0,
+        )
+
+        orchestrator.run()
+
+        (actor,) = actors
+        assert len(actor.run_calls) == 6  # never aborted
+        assert [s.iteration for s in orchestrator.iteration_history] == [3, 6]
+
+    def test_zero_budget_restores_spin_through_behavior(self, tmp_path, monkeypatch):
+        actors = []
+        orchestrator, _ = make_orchestrator(
+            tmp_path,
+            monkeypatch,
+            iterations=5,
+            actor_runner_factory=self._failing_factory(actors),
+            max_consecutive_failures=0,
+        )
+
+        orchestrator.run()
+
+        (actor,) = actors
+        assert len(actor.run_calls) == 5  # every iteration still attempted
+
+    def test_shutdown_failure_not_counted_toward_budget(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        # An actor aborted BY shutdown returns failure, but that must stop
+        # the loop via the shutdown path, never trip the failure budget.
+        holder = {}
+
+        class ShutdownActorRunner(FakeActorRunner):
+            def run(self, num_episodes, iteration, trace_id=None):
+                super().run(num_episodes, iteration, trace_id)
+                holder["orchestrator"].request_shutdown()
+                return False, 0.1
+
+        actors = []
+
+        def factory(config, shutdown_check=None):
+            actors.append(ShutdownActorRunner(config, shutdown_check))
+            return actors[-1]
+
+        orchestrator, _ = make_orchestrator(
+            tmp_path,
+            monkeypatch,
+            iterations=5,
+            actor_runner_factory=factory,
+            max_consecutive_failures=1,
+        )
+        holder["orchestrator"] = orchestrator
+
+        with caplog.at_level(logging.ERROR, logger=orchestrator_module.__name__):
+            orchestrator.run()
+
+        (actor,) = actors
+        assert len(actor.run_calls) == 1
+        assert "Aborting" not in caplog.text  # stopped by shutdown, not budget
 
 
 class TestTrainMetricsHook:

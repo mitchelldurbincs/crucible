@@ -100,8 +100,9 @@ class Orchestrator:
 
     By default the constructor installs SIGINT/SIGTERM handlers for
     graceful shutdown (skipped with a warning off the main thread, where
-    ``signal.signal`` would raise). Hosts that manage their own signals
-    pass ``install_signal_handlers=False`` and call :meth:`request_shutdown`
+    ``signal.signal`` would raise), and :meth:`run` restores the previous
+    handlers when it finishes. Hosts that manage their own signals pass
+    ``install_signal_handlers=False`` and call :meth:`request_shutdown`
     themselves; the loop then stops at the next phase boundary exactly as
     it would on SIGINT.
     """
@@ -167,11 +168,15 @@ class Orchestrator:
 
         # Set up signal handlers for graceful shutdown. signal.signal only
         # works on the main thread, so off it we skip rather than raise --
-        # request_shutdown() remains available either way.
+        # request_shutdown() remains available either way. The previous
+        # handlers are captured via getsignal (not signal()'s return value,
+        # which tests monkeypatch) and restored when run() finishes.
+        self._previous_signal_handlers: dict[int, Any] = {}
         if install_signal_handlers:
             if threading.current_thread() is threading.main_thread():
-                signal.signal(signal.SIGINT, self._signal_handler)
-                signal.signal(signal.SIGTERM, self._signal_handler)
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    self._previous_signal_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, self._signal_handler)
             else:
                 logger.warning(
                     "Not on the main thread; skipping SIGINT/SIGTERM handler "
@@ -196,6 +201,22 @@ class Orchestrator:
         """Handle shutdown signals gracefully."""
         logger.warning(f"Received signal {signum}, requesting shutdown...")
         self._shutdown_requested = True
+
+    def _restore_signal_handlers(self) -> None:
+        """Restore the handlers that were in place before construction.
+
+        A ``None`` entry means the previous handler was installed by
+        non-Python code (``signal.getsignal`` cannot represent it, and
+        ``signal.signal`` rejects ``None``), so it is left alone.
+        """
+        for sig, handler in self._previous_signal_handlers.items():
+            if handler is None:
+                continue
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                logger.debug(f"Could not restore handler for signal {sig}")
+        self._previous_signal_handlers.clear()
 
     def request_shutdown(self) -> None:
         """Request a graceful stop at the next phase boundary.
@@ -563,6 +584,7 @@ class Orchestrator:
         loop_start = time.time()
 
         try:
+            consecutive_failures = 0
             for iteration in range(
                 self.config.start_iteration,
                 self.config.start_iteration + self.config.iterations,
@@ -573,13 +595,29 @@ class Orchestrator:
 
                 stats = self.run_iteration(iteration)
                 if stats:
+                    consecutive_failures = 0
                     self.iteration_history.append(stats)
                     self.stats_manager.save_loop_stats(self.iteration_history)
+                elif not self._shutdown_requested:
+                    # None without a shutdown request is a genuine actor or
+                    # trainer failure; a shutdown-triggered None is handled
+                    # by the check at the top of the next loop pass.
+                    consecutive_failures += 1
+                    limit = self.config.max_consecutive_failures
+                    if limit > 0 and consecutive_failures >= limit:
+                        logger.error(
+                            f"Aborting: {consecutive_failures} consecutive "
+                            f"iteration failures "
+                            f"(max_consecutive_failures={limit})"
+                        )
+                        break
         finally:
-            # Always close out the W&B run, including on shutdown or crash.
-            self.wandb_logger.finish()
+            # Always release shared resources, including on shutdown or
+            # crash. Nested so a raising finish() cannot skip the rest.
+            try:
+                self.wandb_logger.finish()
+            finally:
+                self._replay_buffer.close()
+                self._restore_signal_handlers()
 
         self._log_completion_summary(time.time() - loop_start)
-
-        # Clean up shared resources
-        self._replay_buffer.close()

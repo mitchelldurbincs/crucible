@@ -9,6 +9,7 @@ Python file as ``cmd[0]``; a Windows ``.cmd`` / POSIX shebang script can.)
 
 import logging
 import os
+import signal
 import sys
 import time
 
@@ -25,12 +26,19 @@ from crucible.orchestrator.config import LoopConfig
 # identical, including an empty env_<id> file when CARTRIDGE_TRACE_ID is unset.
 _FAKE_ACTOR_STUB = """\
 import os
+import signal
 import sys
 import time
 
 RECORD_DIR = {record_dir!r}
 EXIT_CODE = {exit_code}
 SLEEP_SECS = {sleep_secs}
+IGNORE_SIGTERM = {ignore_sigterm}
+
+# Installed before the record files are written, so the args_<id> file
+# doubles as a "handler is live" readiness marker for shutdown tests.
+if IGNORE_SIGTERM:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
 actor_id = "unknown"
 args = sys.argv[1:]
@@ -51,7 +59,7 @@ sys.exit(EXIT_CODE)
 """
 
 
-def make_fake_actor(tmp_path, exit_code=0, sleep_secs=0.0):
+def make_fake_actor(tmp_path, exit_code=0, sleep_secs=0.0, ignore_sigterm=False):
     """A stand-in actor executable that records its argv and env, then exits.
 
     Writes one file per --actor-id under <tmp_path>/runs: args_<id> holds the
@@ -72,6 +80,7 @@ def make_fake_actor(tmp_path, exit_code=0, sleep_secs=0.0):
             record_dir=str(record_dir),
             exit_code=exit_code,
             sleep_secs=sleep_secs,
+            ignore_sigterm=ignore_sigterm,
         )
     )
 
@@ -307,3 +316,37 @@ class TestActorRunnerRun:
 
         assert success is False
         assert time.time() - start < 10  # terminated, not waited out
+
+    @pytest.mark.skipif(
+        os.name == "nt",
+        reason="terminate() is TerminateProcess on Windows; SIGTERM cannot be ignored",
+    )
+    def test_sigterm_ignoring_actor_is_killed(self, tmp_path, monkeypatch):
+        # Escalation path: the actor ignores terminate(), so kill() must
+        # land and the process must be reaped before run() returns.
+        monkeypatch.setattr(actor_runner_module, "TERMINATE_WAIT_SECS", 0.5)
+        ready = tmp_path / "runs" / "args_actor-1"  # written after SIG_IGN is live
+        runner, _ = make_actor_runner(
+            tmp_path,
+            sleep_secs=60,
+            ignore_sigterm=True,
+            shutdown_check=lambda: ready.exists(),
+        )
+
+        spawned = []
+        real_popen = actor_runner_module.subprocess.Popen
+
+        def recording_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            spawned.append(proc)
+            return proc
+
+        monkeypatch.setattr(actor_runner_module.subprocess, "Popen", recording_popen)
+
+        success, _ = runner.run(num_episodes=1, iteration=1)
+
+        assert success is False
+        (proc,) = spawned
+        # -SIGKILL proves terminate was ignored, kill landed, and the
+        # post-kill wait reaped the process (returncode set, PID released).
+        assert proc.returncode == -signal.SIGKILL

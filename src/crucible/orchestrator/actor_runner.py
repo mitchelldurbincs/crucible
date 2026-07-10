@@ -21,6 +21,11 @@ logger = logging.getLogger(__name__)
 # of the runner's own log lines.
 output_logger = logging.getLogger(__name__ + ".output")
 
+# Shutdown escalation: grace period after terminate() before kill(), and the
+# reap window after kill(). Module-level so tests can shrink them.
+TERMINATE_WAIT_SECS = 5.0
+KILL_WAIT_SECS = 2.0
+
 
 class _ActorProcess(NamedTuple):
     """A spawned actor subprocess plus its episode quota and log label."""
@@ -141,6 +146,36 @@ class ActorRunner:
         ]
 
     @staticmethod
+    def _terminate_all(processes: list[_ActorProcess]) -> None:
+        """Terminate the given actors, escalating to kill() for stragglers.
+
+        Signals every process before waiting on any, so the grace period is
+        shared rather than per-process, and wraps each step per-process so
+        one hung or raising actor never blocks cleanup of the rest. The
+        post-kill wait reaps the process so its PID is released.
+        """
+        for actor in processes:
+            try:
+                actor.process.terminate()
+            except Exception:
+                logger.exception(f"Failed to terminate {actor.actor_id}")
+        stragglers = []
+        for actor in processes:
+            try:
+                actor.process.wait(timeout=TERMINATE_WAIT_SECS)
+            except subprocess.TimeoutExpired:
+                stragglers.append(actor)
+            except Exception:
+                logger.exception(f"Error waiting for {actor.actor_id}")
+        for actor in stragglers:
+            logger.warning(f"{actor.actor_id} ignored terminate; killing")
+            try:
+                actor.process.kill()
+                actor.process.wait(timeout=KILL_WAIT_SECS)
+            except Exception:
+                logger.exception(f"Failed to kill {actor.actor_id}")
+
+    @staticmethod
     def _stream_output(proc: subprocess.Popen, actor_id: str) -> None:
         """Relay one actor's combined stdout/stderr to output_logger, line-prefixed."""
         while True:
@@ -231,10 +266,7 @@ class ActorRunner:
             while processes:
                 if self._shutdown_check():
                     logger.warning("Shutdown requested, terminating actors...")
-                    for actor in processes:
-                        actor.process.terminate()
-                    for actor in processes:
-                        actor.process.wait(timeout=5)
+                    self._terminate_all(processes)
                     return False, time.time() - start_time
 
                 # Check which processes are done
@@ -267,11 +299,5 @@ class ActorRunner:
 
         except Exception:
             logger.exception("Actor(s) failed")
-            # Clean up any running processes
-            for actor in processes:
-                try:
-                    actor.process.terminate()
-                    actor.process.wait(timeout=2)
-                except Exception:
-                    pass
+            self._terminate_all(processes)  # clean up any running actors
             return False, time.time() - start_time

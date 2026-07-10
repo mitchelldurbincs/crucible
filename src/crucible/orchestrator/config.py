@@ -38,6 +38,10 @@ class LoopConfig:
     start_iteration: int = 1
     episodes_per_iteration: int = 500
     steps_per_iteration: int = 1000
+    # Abort run() after this many consecutive failed iterations. 0 disables
+    # the budget (the pre-hardening behavior: keep attempting every remaining
+    # iteration even when the actor or trainer fails systematically).
+    max_consecutive_failures: int = 3
 
     # Environment
     env_id: str = "tictactoe"
