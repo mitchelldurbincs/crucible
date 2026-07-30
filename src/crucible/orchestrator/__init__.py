@@ -11,7 +11,7 @@ from Cartridge2's central config).
 """
 
 from .actor_runner import ActorRunner
-from .config import IterationStats, LoopConfig
+from .config import ConfigError, IterationStats, LoopConfig
 from .eval_reporting import EvalReportingMixin
 from .eval_runner import EVAL_TEMPERATURE, EvalRunner
 from .orchestrator import Orchestrator, TrainSpec
@@ -21,6 +21,7 @@ from .stats_manager import StatsManager
 __all__ = [
     "EVAL_TEMPERATURE",
     "ActorRunner",
+    "ConfigError",
     "EvalReportingMixin",
     "EvalRunner",
     "IterationStats",

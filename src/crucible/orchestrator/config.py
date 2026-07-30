@@ -11,6 +11,21 @@ from pathlib import Path
 
 from ..protocols import WandbConfigLike
 
+PROMOTION_METRICS = ("win_rate", "solver_optimal")
+
+
+class ConfigError(ValueError):
+    """Raised when a :class:`LoopConfig` cannot describe a runnable loop.
+
+    Collects every violation rather than the first, so an operator fixing a
+    configuration sees the whole list instead of one error per attempt.
+    """
+
+    def __init__(self, problems: list[str]):
+        self.problems = problems
+        joined = "\n  - ".join(problems)
+        super().__init__(f"Invalid LoopConfig:\n  - {joined}")
+
 
 @dataclass
 class IterationStats:
@@ -49,6 +64,10 @@ class LoopConfig:
     # Actor settings
     actor_log_interval: int = 200
     num_actors: int = 1  # Number of parallel actor processes
+    # Seconds an actor gets to exit on SIGTERM before it is killed. Generous by
+    # default so a normal run can flush in-flight transitions; a hung actor
+    # flushes nothing anyway, so the escalation costs no data in practice.
+    actor_shutdown_grace_seconds: float = 15.0
 
     # MCTS simulation ramping: start_sims + (iteration-1) * sim_ramp_rate, capped at max_sims
     mcts_start_sims: int = 50  # Simulations for first iteration
@@ -85,6 +104,120 @@ class LoopConfig:
 
     # Logging
     log_level: str = "INFO"
+
+    def __post_init__(self) -> None:
+        """Coerce path-like fields, then reject unrunnable configurations.
+
+        Runs at construction so a bad value is reported before any side effect.
+        Previously the loop discovered these at iteration 1 -- after the replay
+        buffer had been cleared and a W&B run created -- or, worse, silently
+        disabled a feature the operator believed was enabled.
+        """
+        if not isinstance(self.data_dir, Path):
+            self.data_dir = Path(self.data_dir)
+        if self.actor_binary is not None and not isinstance(self.actor_binary, Path):
+            self.actor_binary = Path(self.actor_binary)
+        self.validate()
+
+    def validate(self) -> None:
+        """Raise :class:`ConfigError` listing every problem with this config."""
+        problems: list[str] = []
+
+        def require(condition: bool, message: str) -> None:
+            if not condition:
+                problems.append(message)
+
+        # num_actors divides the episode count, so 0 is a ZeroDivisionError in
+        # ActorRunner.run rather than a configuration error.
+        require(self.num_actors >= 1, f"num_actors must be >= 1, got {self.num_actors}")
+        require(self.iterations >= 0, f"iterations must be >= 0, got {self.iterations}")
+        require(
+            self.start_iteration >= 1,
+            f"start_iteration must be >= 1, got {self.start_iteration}",
+        )
+        require(
+            self.episodes_per_iteration >= 0,
+            "episodes_per_iteration must be >= 0, "
+            f"got {self.episodes_per_iteration}",
+        )
+        # steps_per_iteration is the W&B step multiplier; 0 collapses every
+        # metric onto step 0, where wandb drops all but the first point.
+        require(
+            self.steps_per_iteration >= 1,
+            f"steps_per_iteration must be >= 1, got {self.steps_per_iteration}",
+        )
+        require(self.batch_size >= 1, f"batch_size must be >= 1, got {self.batch_size}")
+        require(
+            self.learning_rate > 0,
+            f"learning_rate must be > 0, got {self.learning_rate}",
+        )
+        require(
+            self.checkpoint_interval >= 1,
+            f"checkpoint_interval must be >= 1, got {self.checkpoint_interval}",
+        )
+        require(
+            self.actor_log_interval >= 1,
+            f"actor_log_interval must be >= 1, got {self.actor_log_interval}",
+        )
+        require(
+            self.actor_shutdown_grace_seconds >= 0,
+            "actor_shutdown_grace_seconds must be >= 0, "
+            f"got {self.actor_shutdown_grace_seconds}",
+        )
+        require(
+            not self.env_id or self.env_id.strip() == self.env_id,
+            f"env_id must not have surrounding whitespace, got {self.env_id!r}",
+        )
+        require(bool(self.env_id), "env_id must not be empty")
+
+        # MCTS ramp: a start above the cap silently disables ramping, and a
+        # negative rate ramps downward instead of up.
+        require(
+            self.mcts_start_sims >= 1,
+            f"mcts_start_sims must be >= 1, got {self.mcts_start_sims}",
+        )
+        require(
+            self.mcts_start_sims <= self.mcts_max_sims,
+            f"mcts_start_sims ({self.mcts_start_sims}) must be <= mcts_max_sims "
+            f"({self.mcts_max_sims})",
+        )
+        require(
+            self.mcts_sim_ramp_rate >= 0,
+            f"mcts_sim_ramp_rate must be >= 0, got {self.mcts_sim_ramp_rate}",
+        )
+        require(
+            self.temp_threshold >= 0,
+            f"temp_threshold must be >= 0, got {self.temp_threshold}",
+        )
+
+        require(
+            self.eval_interval >= 0,
+            f"eval_interval must be >= 0 (0 disables), got {self.eval_interval}",
+        )
+        require(self.eval_games >= 1, f"eval_games must be >= 1, got {self.eval_games}")
+        require(
+            0.0 <= self.eval_win_threshold <= 1.0,
+            "eval_win_threshold must be a rate in [0, 1], "
+            f"got {self.eval_win_threshold}",
+        )
+        require(
+            self.solver_games >= 0,
+            f"solver_games must be >= 0 (0 disables), got {self.solver_games}",
+        )
+        require(
+            0.0 <= self.promotion_margin <= 1.0,
+            f"promotion_margin must be a rate in [0, 1], got {self.promotion_margin}",
+        )
+        # Unknown metrics are tolerated at decision time as defense in depth,
+        # but a typo here means the loop silently uses a metric nobody chose.
+        require(
+            self.promotion_metric in PROMOTION_METRICS,
+            f"promotion_metric must be one of {list(PROMOTION_METRICS)}, "
+            f"got {self.promotion_metric!r}",
+        )
+
+        if problems:
+            raise ConfigError(problems)
 
     @property
     def models_dir(self) -> Path:

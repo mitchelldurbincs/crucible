@@ -151,6 +151,7 @@ class Orchestrator:
         self._trainer_factory = trainer_factory
         self._trace_starter = trace_starter
         self._warned_missing_metric_keys: set[str] = set()
+        self._replay_buffer_closed = False
 
         # Directories first: every state write goes through atomic_io, which
         # needs the destination's parent to exist in order to place its temp
@@ -160,42 +161,55 @@ class Orchestrator:
         # Initialize shared replay buffer connection (reused across iterations)
         self._replay_buffer = replay_buffer_factory()
 
-        # Initialize components
-        self.stats_manager = StatsManager(config)
-        self.actor_runner = actor_runner_factory(
-            config, shutdown_check=lambda: self._shutdown_requested
-        )
+        # From here on the buffer holds a real resource (a database connection
+        # for the reference consumer). Any failure during the rest of
+        # construction must release it: the caller never receives the instance,
+        # so it would otherwise have no reference to close.
+        try:
+            # Initialize components
+            self.stats_manager = StatsManager(config)
+            self.actor_runner = actor_runner_factory(
+                config, shutdown_check=lambda: self._shutdown_requested
+            )
 
-        # Initialize state
-        self.iteration_history: list[IterationStats] = []
-        self.eval_history: list[dict] = []
+            # Initialize state
+            self.iteration_history: list[IterationStats] = []
+            self.eval_history: list[dict] = []
 
-        # Set up signal handlers for graceful shutdown. signal.signal only
-        # works on the main thread, so off it we skip rather than raise --
-        # request_shutdown() remains available either way.
-        if install_signal_handlers:
-            if threading.current_thread() is threading.main_thread():
-                signal.signal(signal.SIGINT, self._signal_handler)
-                signal.signal(signal.SIGTERM, self._signal_handler)
-            else:
-                logger.warning(
-                    "Not on the main thread; skipping SIGINT/SIGTERM handler "
-                    "installation (use request_shutdown() to stop the loop)"
-                )
+            # Set up signal handlers for graceful shutdown. signal.signal only
+            # works on the main thread, so off it we skip rather than raise --
+            # request_shutdown() remains available either way.
+            if install_signal_handlers:
+                if threading.current_thread() is threading.main_thread():
+                    signal.signal(signal.SIGINT, self._signal_handler)
+                    signal.signal(signal.SIGTERM, self._signal_handler)
+                else:
+                    logger.warning(
+                        "Not on the main thread; skipping SIGINT/SIGTERM handler "
+                        "installation (use request_shutdown() to stop the loop)"
+                    )
 
-        # Auto-resume from previous state if start_iteration is default (1)
-        self._auto_resume_if_needed()
+            # Auto-resume from previous state if start_iteration is default (1)
+            self._auto_resume_if_needed()
 
-        # W&B logger and eval runner are created after auto-resume so the
-        # run name reflects the actual starting iteration.
-        start = self.config.start_iteration
-        self.wandb_logger = make_logger(
-            wandb_config=config.wandb,
-            run_name=f"{config.env_id}_loop_it{start:03d}_{datetime.now():%Y%m%d-%H%M%S}",
-            run_config=self._run_config_dict(),
-            tags=(config.env_id, "alphazero", "loop"),
-        )
-        self.eval_runner = eval_runner_factory(config, wandb_logger=self.wandb_logger)
+            # W&B logger and eval runner are created after auto-resume so the
+            # run name reflects the actual starting iteration.
+            start = self.config.start_iteration
+            run_name = (
+                f"{config.env_id}_loop_it{start:03d}_{datetime.now():%Y%m%d-%H%M%S}"
+            )
+            self.wandb_logger = make_logger(
+                wandb_config=config.wandb,
+                run_name=run_name,
+                run_config=self._run_config_dict(),
+                tags=(config.env_id, "alphazero", "loop"),
+            )
+            self.eval_runner = eval_runner_factory(
+                config, wandb_logger=self.wandb_logger
+            )
+        except BaseException:
+            self._close_replay_buffer()
+            raise
 
     def _signal_handler(self, signum: int, frame: Any) -> None:
         """Handle shutdown signals gracefully."""
@@ -560,6 +574,21 @@ class Orchestrator:
                     f"Final evaluation: {final.eval_win_rate:.1%} win rate vs random"
                 )
 
+    def _close_replay_buffer(self) -> None:
+        """Release the shared transition store, at most once.
+
+        Idempotent so the construction-failure path and :meth:`run` cannot
+        double-close. A failure to close is logged rather than raised: it must
+        never replace the exception that is already unwinding.
+        """
+        if self._replay_buffer_closed:
+            return
+        self._replay_buffer_closed = True
+        try:
+            self._replay_buffer.close()
+        except Exception:
+            logger.exception("Failed to close the replay buffer")
+
     def run(self) -> None:
         """Run the full training loop."""
         self._log_startup_summary()
@@ -580,10 +609,11 @@ class Orchestrator:
                     self.iteration_history.append(stats)
                     self.stats_manager.save_loop_stats(self.iteration_history)
         finally:
-            # Always close out the W&B run, including on shutdown or crash.
+            # Always release shared resources, including on shutdown or crash.
+            # Previously the buffer was closed on the last line of run(), so any
+            # exception from an iteration leaked the connection -- reachable via
+            # the commonest misconfiguration, a missing actor binary.
             self.wandb_logger.finish()
+            self._close_replay_buffer()
 
         self._log_completion_summary(time.time() - loop_start)
-
-        # Clean up shared resources
-        self._replay_buffer.close()

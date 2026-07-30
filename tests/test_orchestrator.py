@@ -17,6 +17,8 @@ import signal
 import threading
 from types import SimpleNamespace
 
+import pytest
+
 from crucible.orchestrator import orchestrator as orchestrator_module
 from crucible.orchestrator.config import IterationStats, LoopConfig
 from crucible.orchestrator.orchestrator import Orchestrator, TrainSpec
@@ -425,6 +427,119 @@ class TestSeamWiring:
         assert traces == ["trace-1", "trace-2"]
         (actor,) = actors
         assert actor.run_calls == [(7, 1, "trace-1"), (7, 2, "trace-2")]
+
+
+class TestReplayBufferLifecycle:
+    """The shared transition store is a real connection; it must always close."""
+
+    def test_closed_once_on_normal_completion(self, tmp_path, monkeypatch):
+        buffer = FakeReplayBuffer()
+        orchestrator, _ = make_orchestrator(
+            tmp_path, monkeypatch, iterations=0, replay_buffer_factory=lambda: buffer
+        )
+
+        orchestrator.run()
+
+        assert buffer.close_calls == 1
+
+    def test_closed_when_iteration_raises(self, tmp_path, monkeypatch):
+        # The exception must still propagate -- cleanup, not suppression.
+        buffer = FakeReplayBuffer()
+        orchestrator, _ = make_orchestrator(
+            tmp_path,
+            monkeypatch,
+            iterations=1,
+            replay_buffer_factory=lambda: buffer,
+        )
+        monkeypatch.setattr(
+            orchestrator, "run_iteration", lambda i: (_ for _ in ()).throw(OSError("x"))
+        )
+
+        with pytest.raises(OSError):
+            orchestrator.run()
+
+        assert buffer.close_calls == 1
+
+    def test_closed_when_actor_runner_raises_missing_binary(
+        self, tmp_path, monkeypatch
+    ):
+        # The commonest misconfiguration: find_binary() raises before the
+        # ActorRunner's own try block, so it propagates all the way out.
+        buffer = FakeReplayBuffer()
+
+        class MissingBinaryActorRunner(FakeActorRunner):
+            def run(self, num_episodes, iteration, trace_id=None):
+                raise FileNotFoundError("Actor binary not found")
+
+        orchestrator, _ = make_orchestrator(
+            tmp_path,
+            monkeypatch,
+            iterations=2,
+            replay_buffer_factory=lambda: buffer,
+            actor_runner_factory=MissingBinaryActorRunner,
+        )
+
+        with pytest.raises(FileNotFoundError):
+            orchestrator.run()
+
+        assert buffer.close_calls == 1
+
+    def test_closed_when_construction_fails_after_buffer_created(
+        self, tmp_path, monkeypatch
+    ):
+        # The caller never gets the instance, so nothing else could close it.
+        buffer = FakeReplayBuffer()
+
+        def exploding_eval_runner_factory(config, wandb_logger=None):
+            raise RuntimeError("eval runner wiring is wrong")
+
+        with pytest.raises(RuntimeError, match="eval runner wiring"):
+            make_orchestrator(
+                tmp_path,
+                monkeypatch,
+                replay_buffer_factory=lambda: buffer,
+                eval_runner_factory=exploding_eval_runner_factory,
+            )
+
+        assert buffer.close_calls == 1
+
+    def test_close_failure_does_not_mask_the_original_exception(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        class UncloseableBuffer(FakeReplayBuffer):
+            def close(self):
+                super().close()
+                raise OSError("connection already dropped")
+
+        buffer = UncloseableBuffer()
+        orchestrator, _ = make_orchestrator(
+            tmp_path,
+            monkeypatch,
+            iterations=1,
+            replay_buffer_factory=lambda: buffer,
+        )
+        monkeypatch.setattr(
+            orchestrator,
+            "run_iteration",
+            lambda i: (_ for _ in ()).throw(ValueError("the real problem")),
+        )
+
+        with caplog.at_level(logging.ERROR, logger=orchestrator_module.__name__):
+            with pytest.raises(ValueError, match="the real problem"):
+                orchestrator.run()
+
+        assert "Failed to close the replay buffer" in caplog.text
+
+    def test_close_is_idempotent_across_paths(self, tmp_path, monkeypatch):
+        buffer = FakeReplayBuffer()
+        orchestrator, _ = make_orchestrator(
+            tmp_path, monkeypatch, iterations=0, replay_buffer_factory=lambda: buffer
+        )
+
+        orchestrator.run()
+        orchestrator._close_replay_buffer()
+
+        assert buffer.close_calls == 1
 
 
 class TestShutdownControls:
