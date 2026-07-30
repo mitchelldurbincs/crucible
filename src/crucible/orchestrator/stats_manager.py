@@ -9,7 +9,9 @@ This module handles saving and loading of training statistics including:
 import json
 import logging
 import time
+from pathlib import Path
 
+from ..persistence import ResumeStateError, read_json, write_json_atomic
 from .config import IterationStats, LoopConfig
 
 logger = logging.getLogger(__name__)
@@ -51,13 +53,11 @@ class StatsManager:
             ],
         }
 
-        with open(self.config.loop_stats_path, "w") as f:
-            json.dump(stats, f, indent=2)
+        write_json_atomic(self.config.loop_stats_path, stats)
 
     def save_eval_stats(self, eval_history: list[dict]) -> None:
         """Save evaluation history to eval_stats.json."""
-        with open(self.config.eval_stats_path, "w") as f:
-            json.dump({"evaluations": eval_history}, f, indent=2)
+        write_json_atomic(self.config.eval_stats_path, {"evaluations": eval_history})
 
     def _format_eval_for_frontend(self, record: dict) -> dict:
         """Convert one eval-history record to the shape the frontend expects."""
@@ -99,8 +99,7 @@ class StatsManager:
             # Read existing stats.json
             stats_data = {}
             if self.config.stats_path.exists():
-                with open(self.config.stats_path) as f:
-                    stats_data = json.load(f)
+                stats_data = read_json(self.config.stats_path)
 
             # Convert eval_history to the format expected by frontend
             formatted_history = [
@@ -116,11 +115,7 @@ class StatsManager:
                     "step": best_iteration * self.config.steps_per_iteration,
                 }
 
-            # Write back atomically
-            temp_path = self.config.stats_path.with_suffix(".json.tmp")
-            with open(temp_path, "w") as f:
-                json.dump(stats_data, f, indent=2)
-            temp_path.replace(self.config.stats_path)
+            write_json_atomic(self.config.stats_path, stats_data)
 
             logger.debug(
                 f"Updated stats.json with {len(formatted_history)} eval records"
@@ -137,65 +132,108 @@ class StatsManager:
         Returns:
             Tuple of (iteration_history, eval_history, start_iteration).
             If no previous state exists, returns empty lists and start_iteration=1.
+
+        Raises:
+            ResumeStateError: If loop_stats.json exists but cannot be
+                interpreted. Resuming is a control-flow decision, and guessing
+                "start over" would clear the replay buffer and retrain across
+                the existing model directory -- the most destructive available
+                guess. Evaluation history is treated differently below: it only
+                feeds display, so losing it degrades rather than misleads.
         """
         iteration_history: list[IterationStats] = []
         eval_history: list[dict] = []
         start_iteration = 1
 
-        # Check if loop_stats.json exists
-        if not self.config.loop_stats_path.exists():
+        path = self.config.loop_stats_path
+        if not path.exists():
             logger.debug("No loop_stats.json found, starting fresh")
             return iteration_history, eval_history, start_iteration
 
-        try:
-            with open(self.config.loop_stats_path) as f:
-                saved_state = json.load(f)
+        iterations = self._read_completed_iterations(path)
+        if not iterations:
+            logger.debug("loop_stats.json has no completed iterations")
+            return iteration_history, eval_history, start_iteration
 
-            iterations = saved_state.get("iterations", [])
-            if not iterations:
-                logger.debug("loop_stats.json has no completed iterations")
-                return iteration_history, eval_history, start_iteration
+        # Find the last completed iteration
+        last_iteration = max(it.get("iteration", 0) for it in iterations)
+        if last_iteration <= 0:
+            return iteration_history, eval_history, start_iteration
 
-            # Find the last completed iteration
-            last_iteration = max(it.get("iteration", 0) for it in iterations)
-            if last_iteration <= 0:
-                return iteration_history, eval_history, start_iteration
-
-            # Resume from the next iteration
-            start_iteration = last_iteration + 1
-            logger.info(
-                f"Auto-resuming from iteration {start_iteration} "
-                f"(found {len(iterations)} completed iterations in loop_stats.json)"
+        # Resume from the next iteration
+        start_iteration = last_iteration + 1
+        logger.info(
+            f"Auto-resuming from iteration {start_iteration} "
+            f"(found {len(iterations)} completed iterations in loop_stats.json)"
+        )
+        if len(iterations) != last_iteration:
+            # Gaps or duplicates mean an earlier run failed part-way through, so
+            # the history is not the contiguous 1..N the summary assumes.
+            logger.warning(
+                f"loop_stats.json holds {len(iterations)} records but the last "
+                f"iteration is {last_iteration}; the history has gaps or duplicates"
             )
 
-            # Restore iteration history for continuity
-            for it_data in iterations:
-                stats = IterationStats(
-                    iteration=it_data.get("iteration", 0),
-                    episodes_generated=it_data.get("episodes", 0),
-                    transitions_generated=it_data.get("transitions", 0),
-                    training_steps=it_data.get("steps", 0),
-                    actor_time_seconds=it_data.get("actor_time", 0.0),
-                    trainer_time_seconds=it_data.get("trainer_time", 0.0),
-                    eval_time_seconds=it_data.get("eval_time", 0.0),
-                    total_time_seconds=it_data.get("total_time", 0.0),
-                    eval_win_rate=it_data.get("eval_win_rate"),
-                    eval_draw_rate=it_data.get("eval_draw_rate"),
-                    timestamp=it_data.get("timestamp", ""),
-                )
-                iteration_history.append(stats)
+        # Restore iteration history for continuity
+        for it_data in iterations:
+            stats = IterationStats(
+                iteration=it_data.get("iteration", 0),
+                episodes_generated=it_data.get("episodes", 0),
+                transitions_generated=it_data.get("transitions", 0),
+                training_steps=it_data.get("steps", 0),
+                actor_time_seconds=it_data.get("actor_time", 0.0),
+                trainer_time_seconds=it_data.get("trainer_time", 0.0),
+                eval_time_seconds=it_data.get("eval_time", 0.0),
+                total_time_seconds=it_data.get("total_time", 0.0),
+                eval_win_rate=it_data.get("eval_win_rate"),
+                eval_draw_rate=it_data.get("eval_draw_rate"),
+                timestamp=it_data.get("timestamp", ""),
+            )
+            iteration_history.append(stats)
 
-            # Also restore eval history if available
-            if self.config.eval_stats_path.exists():
-                try:
-                    with open(self.config.eval_stats_path) as f:
-                        eval_data = json.load(f)
-                    eval_history = eval_data.get("evaluations", [])
-                    logger.debug(f"Restored {len(eval_history)} evaluation records")
-                except Exception as e:
-                    logger.warning(f"Failed to restore eval history: {e}")
-
-        except Exception as e:
-            logger.warning(f"Failed to load loop_stats.json for auto-resume: {e}")
-
+        eval_history = self._load_eval_history()
         return iteration_history, eval_history, start_iteration
+
+    def _read_completed_iterations(self, path: Path) -> list[dict]:
+        """Parse the ``iterations`` list out of loop_stats.json.
+
+        Raises ResumeStateError for anything the file could be other than a
+        valid record set: unparseable JSON, a non-object document, or an
+        ``iterations`` value that is not a list of objects.
+        """
+        try:
+            saved_state = read_json(path)
+        except OSError as e:
+            raise ResumeStateError(path, f"cannot be read ({e})") from e
+        except json.JSONDecodeError as e:
+            raise ResumeStateError(path, f"is not valid JSON ({e})") from e
+
+        if not isinstance(saved_state, dict):
+            raise ResumeStateError(path, "does not contain a JSON object")
+
+        iterations = saved_state.get("iterations", [])
+        if not isinstance(iterations, list):
+            raise ResumeStateError(path, "'iterations' is not a list")
+        if not all(isinstance(it, dict) for it in iterations):
+            raise ResumeStateError(path, "'iterations' contains a non-object entry")
+        return iterations
+
+    def _load_eval_history(self) -> list[dict]:
+        """Load eval history if present, tolerating loss.
+
+        Unlike loop_stats.json this only drives display, so a corrupt file
+        degrades the run (empty history, warning logged) rather than stopping it.
+        """
+        path = self.config.eval_stats_path
+        if not path.exists():
+            return []
+        try:
+            eval_data = read_json(path)
+            eval_history = eval_data["evaluations"]
+            if not isinstance(eval_history, list):
+                raise TypeError("'evaluations' is not a list")
+        except Exception as e:
+            logger.warning(f"Failed to restore eval history from {path}: {e}")
+            return []
+        logger.debug(f"Restored {len(eval_history)} evaluation records")
+        return eval_history

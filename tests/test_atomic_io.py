@@ -62,6 +62,22 @@ class TestAtomicWrite:
         assert dest.read_text() == "old"
         assert entries(tmp_path) == {"out.txt"}
 
+    def test_keyboard_interrupt_mid_write_leaves_no_temp_file(self, tmp_path):
+        # Ctrl-C during a write is the most likely interruption in practice, and
+        # KeyboardInterrupt is a BaseException -- cleanup must cover it or every
+        # interrupted run leaks a temp file into the data directory.
+        dest = tmp_path / "out.txt"
+        dest.write_text("old")
+
+        def write(temp: str) -> None:
+            Path(temp).write_text("half")
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            atomic_write(dest, write)
+        assert dest.read_text() == "old"
+        assert entries(tmp_path) == {"out.txt"}
+
     def test_writer_exception_on_new_dest_leaves_nothing_behind(self, tmp_path):
         dest = tmp_path / "out.txt"
 

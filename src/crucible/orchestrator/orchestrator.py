@@ -152,6 +152,11 @@ class Orchestrator:
         self._trace_starter = trace_starter
         self._warned_missing_metric_keys: set[str] = set()
 
+        # Directories first: every state write goes through atomic_io, which
+        # needs the destination's parent to exist in order to place its temp
+        # file there. run_iteration() is public, so this cannot wait for run().
+        self._ensure_directories()
+
         # Initialize shared replay buffer connection (reused across iterations)
         self._replay_buffer = replay_buffer_factory()
 
@@ -557,7 +562,6 @@ class Orchestrator:
 
     def run(self) -> None:
         """Run the full training loop."""
-        self._ensure_directories()
         self._log_startup_summary()
 
         loop_start = time.time()

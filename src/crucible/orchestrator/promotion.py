@@ -6,10 +6,11 @@ there (``self.config``, ``self.best_solver_rate``, ``self._solver_enabled``,
 ``self._run_solver_eval``, ...).
 """
 
-import json
 import logging
-import shutil
 from datetime import datetime
+
+from ..atomic_io import atomic_copy
+from ..persistence import read_json, write_json_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -73,19 +74,13 @@ class PromotionMixin:
         Legacy files (pre solver-eval) lack the solver rate — read with
         .get() so they load fine and the rate backfills lazily.
         """
-        if not self.config.best_model_info_path.exists():
+        data, readable = self._read_best_model_info()
+        if not readable or not data:
             return
 
-        try:
-            with open(self.config.best_model_info_path) as f:
-                data = json.load(f)
-            self.best_model_iteration = data.get("iteration")
-            self.best_solver_rate = data.get("solver_value_optimal_rate")
-            logger.info(
-                f"Loaded best model info: iteration {self.best_model_iteration}"
-            )
-        except Exception as e:
-            logger.warning(f"Failed to load best model info: {e}")
+        self.best_model_iteration = data.get("iteration")
+        self.best_solver_rate = data.get("solver_value_optimal_rate")
+        logger.info(f"Loaded best model info: iteration {self.best_model_iteration}")
 
     def _save_best_model_info(
         self,
@@ -102,8 +97,7 @@ class PromotionMixin:
             "promotion_metric": metric,
             "timestamp": datetime.now().isoformat(),
         }
-        with open(self.config.best_model_info_path, "w") as f:
-            json.dump(data, f, indent=2)
+        write_json_atomic(self.config.best_model_info_path, data)
 
     def promote_to_best(
         self,
@@ -121,13 +115,20 @@ class PromotionMixin:
                 available (recorded regardless of the metric used, so a
                 later switch to solver_optimal needs no backfill).
             metric: The promotion metric that made this decision.
+
+        The model file is copied atomically and the metadata written afterwards:
+        a crash between the two leaves a new best model described by stale
+        metadata, which the next promotion corrects. The reverse order would
+        leave metadata pointing at a model that was never installed, and a
+        non-atomic copy would leave a truncated gatekeeper that no later
+        iteration can recover from.
         """
         current_path = self.config.latest_model_path
         if not current_path.exists():
             logger.warning("Cannot promote: latest.onnx not found")
             return
 
-        shutil.copy(current_path, self.config.best_model_path)
+        atomic_copy(current_path, self.config.best_model_path)
         self.best_model_iteration = iteration
         self.best_solver_rate = solver_rate
         self._save_best_model_info(iteration, win_rate, solver_rate, metric)
@@ -172,18 +173,47 @@ class PromotionMixin:
             return None
 
         self.best_solver_rate = best_results.overall.value_optimal_rate
-        # Preserve existing metadata fields while adding the rate.
-        data = {}
-        if self.config.best_model_info_path.exists():
-            try:
-                with open(self.config.best_model_info_path) as f:
-                    data = json.load(f)
-            except Exception:
-                data = {}
+
+        # Preserve existing metadata fields while adding the rate. A read that
+        # fails must NOT be treated as "no fields to preserve": rewriting the
+        # file from an empty dict would drop `iteration`, the only record of
+        # which training iteration best.onnx came from, and it cannot be
+        # recovered from the model file. The rate stays usable in memory for
+        # this run's promotion decision; only persistence is skipped.
+        data, readable = self._read_best_model_info()
+        if not readable:
+            logger.error(
+                "Refusing to rewrite unreadable %s; the backfilled solver rate "
+                "(%.1f%%) applies to this run but was not persisted",
+                self.config.best_model_info_path,
+                self.best_solver_rate * 100,
+            )
+            return self.best_solver_rate
+
         data["solver_value_optimal_rate"] = self.best_solver_rate
-        with open(self.config.best_model_info_path, "w") as f:
-            json.dump(data, f, indent=2)
+        write_json_atomic(self.config.best_model_info_path, data)
         logger.info(
             f"Best model solver value-optimal rate: {self.best_solver_rate:.1%}"
         )
         return self.best_solver_rate
+
+    def _read_best_model_info(self) -> tuple[dict, bool]:
+        """Read best_model.json, reporting whether the read actually succeeded.
+
+        Returns ``(fields, readable)``. An absent file is readable with no
+        fields -- there is nothing to preserve, so writing a fresh record is
+        safe. A present-but-unparseable file is NOT readable, and callers must
+        not overwrite it.
+        """
+        path = self.config.best_model_info_path
+        if not path.exists():
+            return {}, True
+        try:
+            data = read_json(path)
+        except Exception as e:
+            logger.warning(f"Failed to read {path}: {e}")
+            return {}, False
+        if not isinstance(data, dict):
+            logger.warning(f"{path} does not contain a JSON object")
+            return {}, False
+        return data, True
