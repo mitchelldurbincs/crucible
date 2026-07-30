@@ -294,13 +294,42 @@ class Orchestrator:
         """Get the current number of transitions in the replay buffer."""
         return self._replay_buffer.count(env_id=self.config.env_id)
 
+    def _final_iteration(self) -> int:
+        """The highest iteration number this run will reach.
+
+        ``iterations`` counts the iterations this invocation runs, so a resumed
+        run ends past it: resuming at 41 with ``iterations=100`` covers 41..140.
+        """
+        return self.config.start_iteration + self.config.iterations - 1
+
+    def _lr_total_steps(self) -> int:
+        """Horizon handed to the host trainer for continuous LR decay.
+
+        Must cover every step this run will actually take. It was previously
+        ``iterations * steps_per_iteration``, computed as if the run began at
+        iteration 1, so on any resumed run the later iterations' ``start_step``
+        ran past the end of the schedule -- resuming at 3 with iterations=100
+        and steps_per_iteration=1000 gave a 100,000-step horizon for a run whose
+        final iteration starts at step 101,000. Depending on the host's
+        scheduler that clamps, zeroes, or wraps the learning rate for the tail
+        of every resumed run, silently and with no warning from either side.
+        """
+        return max(self._final_iteration(), 1) * self.config.steps_per_iteration
+
     def _run_trainer(self, num_steps: int, start_step: int) -> tuple[bool, float]:
         """Run the trainer for a specified number of steps.
 
         Returns (success, elapsed_seconds).
         """
-        # Calculate total training steps across all iterations for continuous LR decay.
-        lr_total_steps = self.config.iterations * self.config.steps_per_iteration
+        lr_total_steps = self._lr_total_steps()
+        # The LR horizon must cover this iteration's steps, or the host's
+        # scheduler is being asked to extrapolate past its own end.
+        if start_step + num_steps > lr_total_steps:
+            raise AssertionError(
+                f"LR schedule horizon {lr_total_steps} does not cover steps "
+                f"{start_step}..{start_step + num_steps} of iteration range "
+                f"{self.config.start_iteration}..{self._final_iteration()}"
+            )
 
         spec = TrainSpec(
             model_dir=str(self.config.models_dir),
@@ -488,7 +517,15 @@ class Orchestrator:
         else:
             logger.info(f"Starting from iteration {self.config.start_iteration}")
 
-        logger.info(f"Target iterations: {self.config.iterations}")
+        # State the resolved window explicitly: `iterations` counts what this
+        # invocation runs, so on a resumed run the last iteration is not
+        # `iterations`, and the LR horizon follows the window rather than the
+        # count.
+        logger.info(
+            f"Iterations this session: {self.config.iterations} "
+            f"(running {self.config.start_iteration}..{self._final_iteration()})"
+        )
+        logger.info(f"LR schedule horizon: {self._lr_total_steps()} steps")
         logger.info(f"Episodes per iteration: {self.config.episodes_per_iteration}")
         logger.info(f"Steps per iteration: {self.config.steps_per_iteration}")
         logger.info(f"Parallel actors: {self.config.num_actors}")

@@ -378,6 +378,76 @@ class TestSeamWiring:
         orchestrator._shutdown_requested = True
         assert spec.shutdown_check() is True
 
+    def test_lr_horizon_covers_every_step_of_a_resumed_run(self, tmp_path, monkeypatch):
+        # `iterations` counts this invocation's iterations, so resuming at 3
+        # with iterations=4 runs 3..6. The horizon used to be computed as if the
+        # run began at 1, leaving the tail of every resumed run past the end of
+        # the host's LR schedule.
+        StatsManager(LoopConfig(data_dir=tmp_path)).save_loop_stats(
+            [make_iteration_stats(1), make_iteration_stats(2)]
+        )
+        specs = []
+
+        def factory(spec):
+            specs.append(spec)
+            return FakeTrainer(spec)
+
+        orchestrator, _ = make_orchestrator(
+            tmp_path,
+            monkeypatch,
+            iterations=4,
+            trainer_factory=factory,
+            steps_per_iteration=50,
+            eval_interval=0,
+        )
+        assert orchestrator.config.start_iteration == 3
+
+        orchestrator.run()
+
+        assert [s.start_step for s in specs] == [100, 150, 200, 250]
+        for spec in specs:
+            assert spec.start_step + spec.total_steps <= spec.lr_total_steps
+        # Horizon follows the final iteration (6), not the count (4).
+        assert {s.lr_total_steps for s in specs} == {300}
+
+    def test_lr_horizon_unchanged_for_a_fresh_run(self, tmp_path, monkeypatch):
+        specs = []
+        orchestrator, _ = make_orchestrator(
+            tmp_path,
+            monkeypatch,
+            iterations=4,
+            trainer_factory=lambda spec: specs.append(spec) or FakeTrainer(spec),
+            steps_per_iteration=50,
+        )
+
+        orchestrator.run_iteration(1)
+
+        assert specs[0].lr_total_steps == 200  # iterations * steps_per_iteration
+
+    def test_horizon_breach_aborts_the_run_and_releases_the_buffer(
+        self, tmp_path, monkeypatch
+    ):
+        # Guards the invariant itself. A breach means the LR schedule is wrong,
+        # so it propagates rather than being folded into the "trainer failed"
+        # path: continuing would silently mis-train for the rest of the run.
+        trainers = []
+        buffer = FakeReplayBuffer()
+        orchestrator, _ = make_orchestrator(
+            tmp_path,
+            monkeypatch,
+            iterations=2,
+            replay_buffer_factory=lambda: buffer,
+            trainer_factory=lambda spec: trainers.append(spec) or FakeTrainer(spec),
+            steps_per_iteration=50,
+        )
+        monkeypatch.setattr(orchestrator, "_lr_total_steps", lambda: 10)
+
+        with pytest.raises(AssertionError, match="does not cover steps"):
+            orchestrator.run()
+
+        assert trainers == []  # never constructed on a bad schedule
+        assert buffer.close_calls == 1  # and the run still cleans up
+
     def test_trainspec_defaults_mirror_orchestrator_constants(self):
         spec = TrainSpec(
             model_dir="m",
