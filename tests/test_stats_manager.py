@@ -1,11 +1,13 @@
 """Tests for StatsManager persistence (loop/eval/frontend stats files)."""
 
 import json
+import logging
 
 import pytest
 
 from crucible.orchestrator.config import IterationStats, LoopConfig
 from crucible.orchestrator.stats_manager import StatsManager
+from crucible.persistence import ResumeStateError
 
 
 def make_iteration_stats(iteration):
@@ -61,11 +63,64 @@ class TestStatsManager:
 
         assert manager.load_previous_state() == ([], [], 1)
 
-    def test_corrupt_loop_stats_starts_fresh(self, tmp_path):
+    def test_corrupt_loop_stats_fails_closed(self, tmp_path):
+        # Resuming is a control-flow decision: guessing "start over" would clear
+        # the replay buffer and retrain over the existing model directory, so a
+        # file that exists but cannot be interpreted must stop the run.
         manager = self._manager(tmp_path)
         manager.config.loop_stats_path.write_text("{not json")
 
-        assert manager.load_previous_state() == ([], [], 1)
+        with pytest.raises(ResumeStateError) as excinfo:
+            manager.load_previous_state()
+
+        assert excinfo.value.path == manager.config.loop_stats_path
+        assert "not valid JSON" in str(excinfo.value)
+
+    def test_truncated_loop_stats_fails_closed(self, tmp_path):
+        # The realistic corruption: killed mid-write with real history on disk.
+        manager = self._manager(tmp_path)
+        manager.save_loop_stats([make_iteration_stats(i) for i in range(1, 41)])
+        full = manager.config.loop_stats_path.read_text()
+        manager.config.loop_stats_path.write_text(full[: len(full) // 2])
+
+        with pytest.raises(ResumeStateError):
+            manager.load_previous_state()
+
+    @pytest.mark.parametrize(
+        ("contents", "expected"),
+        [
+            ("[1, 2, 3]", "does not contain a JSON object"),
+            ('{"iterations": 5}', "'iterations' is not a list"),
+            ('{"iterations": [{"iteration": 1}, 7]}', "non-object entry"),
+        ],
+        ids=["not-an-object", "iterations-not-a-list", "non-object-entry"],
+    )
+    def test_structurally_invalid_loop_stats_fails_closed(
+        self, tmp_path, contents, expected
+    ):
+        # Valid JSON is not enough -- the document must actually be a record set,
+        # or the resume arithmetic below it operates on garbage.
+        manager = self._manager(tmp_path)
+        manager.config.loop_stats_path.write_text(contents)
+
+        with pytest.raises(ResumeStateError, match=expected):
+            manager.load_previous_state()
+
+    def test_absent_loop_stats_is_a_clean_start_not_an_error(self, tmp_path):
+        # The distinction that matters: absent means fresh, corrupt means stop.
+        assert self._manager(tmp_path).load_previous_state() == ([], [], 1)
+
+    def test_gapped_history_warns(self, tmp_path, caplog):
+        manager = self._manager(tmp_path)
+        manager.config.loop_stats_path.write_text(
+            json.dumps({"iterations": [{"iteration": 1}, {"iteration": 5}]})
+        )
+
+        with caplog.at_level(logging.WARNING):
+            _, _, start_iteration = manager.load_previous_state()
+
+        assert start_iteration == 6
+        assert "gaps or duplicates" in caplog.text
 
     def test_corrupt_eval_stats_keeps_iteration_history(self, tmp_path):
         manager = self._manager(tmp_path)

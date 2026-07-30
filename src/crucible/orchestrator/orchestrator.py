@@ -151,46 +151,65 @@ class Orchestrator:
         self._trainer_factory = trainer_factory
         self._trace_starter = trace_starter
         self._warned_missing_metric_keys: set[str] = set()
+        self._replay_buffer_closed = False
+
+        # Directories first: every state write goes through atomic_io, which
+        # needs the destination's parent to exist in order to place its temp
+        # file there. run_iteration() is public, so this cannot wait for run().
+        self._ensure_directories()
 
         # Initialize shared replay buffer connection (reused across iterations)
         self._replay_buffer = replay_buffer_factory()
 
-        # Initialize components
-        self.stats_manager = StatsManager(config)
-        self.actor_runner = actor_runner_factory(
-            config, shutdown_check=lambda: self._shutdown_requested
-        )
+        # From here on the buffer holds a real resource (a database connection
+        # for the reference consumer). Any failure during the rest of
+        # construction must release it: the caller never receives the instance,
+        # so it would otherwise have no reference to close.
+        try:
+            # Initialize components
+            self.stats_manager = StatsManager(config)
+            self.actor_runner = actor_runner_factory(
+                config, shutdown_check=lambda: self._shutdown_requested
+            )
 
-        # Initialize state
-        self.iteration_history: list[IterationStats] = []
-        self.eval_history: list[dict] = []
+            # Initialize state
+            self.iteration_history: list[IterationStats] = []
+            self.eval_history: list[dict] = []
 
-        # Set up signal handlers for graceful shutdown. signal.signal only
-        # works on the main thread, so off it we skip rather than raise --
-        # request_shutdown() remains available either way.
-        if install_signal_handlers:
-            if threading.current_thread() is threading.main_thread():
-                signal.signal(signal.SIGINT, self._signal_handler)
-                signal.signal(signal.SIGTERM, self._signal_handler)
-            else:
-                logger.warning(
-                    "Not on the main thread; skipping SIGINT/SIGTERM handler "
-                    "installation (use request_shutdown() to stop the loop)"
-                )
+            # Set up signal handlers for graceful shutdown. signal.signal only
+            # works on the main thread, so off it we skip rather than raise --
+            # request_shutdown() remains available either way.
+            if install_signal_handlers:
+                if threading.current_thread() is threading.main_thread():
+                    signal.signal(signal.SIGINT, self._signal_handler)
+                    signal.signal(signal.SIGTERM, self._signal_handler)
+                else:
+                    logger.warning(
+                        "Not on the main thread; skipping SIGINT/SIGTERM handler "
+                        "installation (use request_shutdown() to stop the loop)"
+                    )
 
-        # Auto-resume from previous state if start_iteration is default (1)
-        self._auto_resume_if_needed()
+            # Auto-resume from previous state if start_iteration is default (1)
+            self._auto_resume_if_needed()
 
-        # W&B logger and eval runner are created after auto-resume so the
-        # run name reflects the actual starting iteration.
-        start = self.config.start_iteration
-        self.wandb_logger = make_logger(
-            wandb_config=config.wandb,
-            run_name=f"{config.env_id}_loop_it{start:03d}_{datetime.now():%Y%m%d-%H%M%S}",
-            run_config=self._run_config_dict(),
-            tags=(config.env_id, "alphazero", "loop"),
-        )
-        self.eval_runner = eval_runner_factory(config, wandb_logger=self.wandb_logger)
+            # W&B logger and eval runner are created after auto-resume so the
+            # run name reflects the actual starting iteration.
+            start = self.config.start_iteration
+            run_name = (
+                f"{config.env_id}_loop_it{start:03d}_{datetime.now():%Y%m%d-%H%M%S}"
+            )
+            self.wandb_logger = make_logger(
+                wandb_config=config.wandb,
+                run_name=run_name,
+                run_config=self._run_config_dict(),
+                tags=(config.env_id, "alphazero", "loop"),
+            )
+            self.eval_runner = eval_runner_factory(
+                config, wandb_logger=self.wandb_logger
+            )
+        except BaseException:
+            self._close_replay_buffer()
+            raise
 
     def _signal_handler(self, signum: int, frame: Any) -> None:
         """Handle shutdown signals gracefully."""
@@ -275,13 +294,42 @@ class Orchestrator:
         """Get the current number of transitions in the replay buffer."""
         return self._replay_buffer.count(env_id=self.config.env_id)
 
+    def _final_iteration(self) -> int:
+        """The highest iteration number this run will reach.
+
+        ``iterations`` counts the iterations this invocation runs, so a resumed
+        run ends past it: resuming at 41 with ``iterations=100`` covers 41..140.
+        """
+        return self.config.start_iteration + self.config.iterations - 1
+
+    def _lr_total_steps(self) -> int:
+        """Horizon handed to the host trainer for continuous LR decay.
+
+        Must cover every step this run will actually take. It was previously
+        ``iterations * steps_per_iteration``, computed as if the run began at
+        iteration 1, so on any resumed run the later iterations' ``start_step``
+        ran past the end of the schedule -- resuming at 3 with iterations=100
+        and steps_per_iteration=1000 gave a 100,000-step horizon for a run whose
+        final iteration starts at step 101,000. Depending on the host's
+        scheduler that clamps, zeroes, or wraps the learning rate for the tail
+        of every resumed run, silently and with no warning from either side.
+        """
+        return max(self._final_iteration(), 1) * self.config.steps_per_iteration
+
     def _run_trainer(self, num_steps: int, start_step: int) -> tuple[bool, float]:
         """Run the trainer for a specified number of steps.
 
         Returns (success, elapsed_seconds).
         """
-        # Calculate total training steps across all iterations for continuous LR decay.
-        lr_total_steps = self.config.iterations * self.config.steps_per_iteration
+        lr_total_steps = self._lr_total_steps()
+        # The LR horizon must cover this iteration's steps, or the host's
+        # scheduler is being asked to extrapolate past its own end.
+        if start_step + num_steps > lr_total_steps:
+            raise AssertionError(
+                f"LR schedule horizon {lr_total_steps} does not cover steps "
+                f"{start_step}..{start_step + num_steps} of iteration range "
+                f"{self.config.start_iteration}..{self._final_iteration()}"
+            )
 
         spec = TrainSpec(
             model_dir=str(self.config.models_dir),
@@ -469,7 +517,15 @@ class Orchestrator:
         else:
             logger.info(f"Starting from iteration {self.config.start_iteration}")
 
-        logger.info(f"Target iterations: {self.config.iterations}")
+        # State the resolved window explicitly: `iterations` counts what this
+        # invocation runs, so on a resumed run the last iteration is not
+        # `iterations`, and the LR horizon follows the window rather than the
+        # count.
+        logger.info(
+            f"Iterations this session: {self.config.iterations} "
+            f"(running {self.config.start_iteration}..{self._final_iteration()})"
+        )
+        logger.info(f"LR schedule horizon: {self._lr_total_steps()} steps")
         logger.info(f"Episodes per iteration: {self.config.episodes_per_iteration}")
         logger.info(f"Steps per iteration: {self.config.steps_per_iteration}")
         logger.info(f"Parallel actors: {self.config.num_actors}")
@@ -555,9 +611,23 @@ class Orchestrator:
                     f"Final evaluation: {final.eval_win_rate:.1%} win rate vs random"
                 )
 
+    def _close_replay_buffer(self) -> None:
+        """Release the shared transition store, at most once.
+
+        Idempotent so the construction-failure path and :meth:`run` cannot
+        double-close. A failure to close is logged rather than raised: it must
+        never replace the exception that is already unwinding.
+        """
+        if self._replay_buffer_closed:
+            return
+        self._replay_buffer_closed = True
+        try:
+            self._replay_buffer.close()
+        except Exception:
+            logger.exception("Failed to close the replay buffer")
+
     def run(self) -> None:
         """Run the full training loop."""
-        self._ensure_directories()
         self._log_startup_summary()
 
         loop_start = time.time()
@@ -576,10 +646,11 @@ class Orchestrator:
                     self.iteration_history.append(stats)
                     self.stats_manager.save_loop_stats(self.iteration_history)
         finally:
-            # Always close out the W&B run, including on shutdown or crash.
+            # Always release shared resources, including on shutdown or crash.
+            # Previously the buffer was closed on the last line of run(), so any
+            # exception from an iteration leaked the connection -- reachable via
+            # the commonest misconfiguration, a missing actor binary.
             self.wandb_logger.finish()
+            self._close_replay_buffer()
 
         self._log_completion_summary(time.time() - loop_start)
-
-        # Clean up shared resources
-        self._replay_buffer.close()

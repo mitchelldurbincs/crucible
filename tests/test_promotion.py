@@ -6,7 +6,12 @@ surface the mixin documents (in Cartridge2 that host is ``EvalRunner``).
 """
 
 import json
+from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
+
+from crucible import atomic_io
 from crucible.orchestrator.config import LoopConfig
 from crucible.orchestrator.promotion import PromotionMixin, should_promote
 
@@ -125,6 +130,93 @@ class TestBestModelInfo:
         reloaded = PromotionHost(host.config)
         assert reloaded.best_solver_rate == 0.611
         assert reloaded.best_model_iteration == 7
+
+    def test_unreadable_info_is_not_overwritten_by_backfill(self, tmp_path):
+        # `iteration` is the only record of which training iteration best.onnx
+        # came from and cannot be recovered from the model file, so a failed
+        # read must never lead to a rewrite from an empty dict.
+        host = make_host(tmp_path)
+        partial = '{"iteration": 7, "win_rate_when_pro'
+        host.config.best_model_info_path.write_text(partial)
+        host._solver_enabled = lambda: True
+        host._run_solver_eval = lambda path, cfg: SimpleNamespace(
+            overall=SimpleNamespace(value_optimal_rate=0.42)
+        )
+        host.best_solver_rate = None
+
+        rate = host._ensure_best_solver_rate(game_config=None)
+
+        # The rate is usable for this run's decision...
+        assert rate == 0.42
+        assert host.best_solver_rate == 0.42
+        # ...but the unreadable file is left exactly as it was.
+        assert host.config.best_model_info_path.read_text() == partial
+
+    def test_readable_info_keeps_all_fields_through_backfill(self, tmp_path):
+        host = make_host(tmp_path)
+        host.config.best_model_info_path.write_text(
+            json.dumps(
+                {
+                    "iteration": 5,
+                    "win_rate_when_promoted": 0.8,
+                    "promotion_metric": "win_rate",
+                    "timestamp": "t",
+                }
+            )
+        )
+        host._solver_enabled = lambda: True
+        host._run_solver_eval = lambda path, cfg: SimpleNamespace(
+            overall=SimpleNamespace(value_optimal_rate=0.42)
+        )
+        host.best_solver_rate = None
+
+        host._ensure_best_solver_rate(game_config=None)
+
+        data = json.loads(host.config.best_model_info_path.read_text())
+        assert data == {
+            "iteration": 5,
+            "win_rate_when_promoted": 0.8,
+            "promotion_metric": "win_rate",
+            "timestamp": "t",
+            "solver_value_optimal_rate": 0.42,
+        }
+
+    def test_promotion_leaves_no_temp_files(self, tmp_path):
+        # Model copy and metadata write both go through atomic_io, which writes
+        # a temp file in the destination directory and renames it away.
+        host = make_host(tmp_path)
+        host.config.latest_model_path.write_bytes(b"\x00ONNX-V2")
+
+        host.promote_to_best(4, 0.9)
+
+        assert host.config.best_model_path.read_bytes() == b"\x00ONNX-V2"
+        assert {p.name for p in host.config.models_dir.iterdir()} == {
+            "latest.onnx",
+            "best.onnx",
+        }
+        assert {p.name for p in tmp_path.iterdir()} == {"models", "best_model.json"}
+
+    def test_failed_model_copy_leaves_previous_best_intact(self, tmp_path, monkeypatch):
+        host = make_host(tmp_path)
+        host.config.best_model_path.write_bytes(b"GOOD-V1")
+        host.config.latest_model_path.write_bytes(b"NEW-V2")
+
+        def exploding_copy(src, dst):
+            Path(dst).write_bytes(b"HALF")
+            raise OSError("disk full")
+
+        monkeypatch.setattr(atomic_io.shutil, "copy2", exploding_copy)
+
+        with pytest.raises(OSError, match="disk full"):
+            host.promote_to_best(4, 0.9)
+
+        # A truncated best.onnx would poison the gatekeeper for the rest of the
+        # run with no way back, so the old bytes must survive.
+        assert host.config.best_model_path.read_bytes() == b"GOOD-V1"
+        assert {p.name for p in host.config.models_dir.iterdir()} == {
+            "latest.onnx",
+            "best.onnx",
+        }
 
     def test_legacy_info_loads_with_none_rate(self, tmp_path):
         host = make_host(tmp_path)

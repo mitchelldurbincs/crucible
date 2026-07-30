@@ -21,6 +21,16 @@ logger = logging.getLogger(__name__)
 # of the runner's own log lines.
 output_logger = logging.getLogger(__name__ + ".output")
 
+# How long to wait for a process to disappear after SIGKILL. Unlike the
+# SIGTERM grace period this is not configurable: a process that ignores SIGKILL
+# is stuck in the kernel, and no amount of extra waiting helps.
+_KILL_WAIT_SECONDS = 5.0
+
+# How long to wait for each output-relay thread to drain its pipe once its actor
+# has exited. Short: the threads are daemons and the pipes are nearly empty by
+# then, so this only covers the last few buffered lines.
+_OUTPUT_JOIN_TIMEOUT_SECONDS = 1.0
+
 
 class _ActorProcess(NamedTuple):
     """A spawned actor subprocess plus its episode quota and log label."""
@@ -140,6 +150,42 @@ class ActorRunner:
             "--no-watch",  # Orchestrator pre-loads model; no hot-reload needed
         ]
 
+    def _terminate_all(self, actors: list[_ActorProcess]) -> None:
+        """Stop every actor, escalating to SIGKILL if SIGTERM is ignored.
+
+        Without the escalation an actor that blocks in a syscall or installs its
+        own SIGTERM handler simply survives: it keeps its database connection and
+        keeps writing transitions into the data directory the next iteration
+        trains on, and on container shutdown it becomes an orphan. This never
+        raises -- it is called from shutdown and failure paths where an
+        exception would replace the real reason for stopping.
+        """
+        grace = self.config.actor_shutdown_grace_seconds
+        for actor in actors:
+            try:
+                actor.process.terminate()
+            except Exception:
+                logger.warning(f"Could not signal {actor.actor_id}", exc_info=True)
+        for actor in actors:
+            try:
+                actor.process.wait(timeout=grace)
+            except subprocess.TimeoutExpired:
+                logger.warning(
+                    f"{actor.actor_id} (pid {actor.process.pid}) ignored SIGTERM "
+                    f"after {grace:.0f}s; killing it"
+                )
+                try:
+                    actor.process.kill()
+                    actor.process.wait(timeout=_KILL_WAIT_SECONDS)
+                except Exception:
+                    logger.error(
+                        f"{actor.actor_id} (pid {actor.process.pid}) survived SIGKILL; "
+                        "it may still hold resources",
+                        exc_info=True,
+                    )
+            except Exception:
+                logger.warning(f"Error waiting for {actor.actor_id}", exc_info=True)
+
     @staticmethod
     def _stream_output(proc: subprocess.Popen, actor_id: str) -> None:
         """Relay one actor's combined stdout/stderr to output_logger, line-prefixed."""
@@ -231,10 +277,12 @@ class ActorRunner:
             while processes:
                 if self._shutdown_check():
                     logger.warning("Shutdown requested, terminating actors...")
-                    for actor in processes:
-                        actor.process.terminate()
-                    for actor in processes:
-                        actor.process.wait(timeout=5)
+                    self._terminate_all(processes)
+                    self._join_output_threads(threads)
+                    logger.warning(
+                        f"{len(processes)} actor(s) terminated on shutdown "
+                        f"after {time.time() - start_time:.1f}s"
+                    )
                     return False, time.time() - start_time
 
                 # Check which processes are done
@@ -255,9 +303,7 @@ class ActorRunner:
                 if processes:
                     time.sleep(0.1)
 
-            # Wait for output threads to finish
-            for t in threads:
-                t.join(timeout=1.0)
+            self._join_output_threads(threads)
 
             elapsed = time.time() - start_time
 
@@ -267,11 +313,15 @@ class ActorRunner:
 
         except Exception:
             logger.exception("Actor(s) failed")
-            # Clean up any running processes
-            for actor in processes:
-                try:
-                    actor.process.terminate()
-                    actor.process.wait(timeout=2)
-                except Exception:
-                    pass
+            self._terminate_all(processes)
             return False, time.time() - start_time
+
+    @staticmethod
+    def _join_output_threads(threads: list[threading.Thread]) -> None:
+        """Wait briefly for the relay threads to drain their pipes.
+
+        Bounded so a thread still blocked on a pipe cannot hold up the loop; the
+        threads are daemons, so anything left is abandoned at process exit.
+        """
+        for t in threads:
+            t.join(timeout=_OUTPUT_JOIN_TIMEOUT_SECONDS)
