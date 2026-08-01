@@ -408,6 +408,43 @@ class TestEvalFailurePaths:
         assert elapsed >= 0.0
         assert history == []
 
+    def test_unloadable_best_model_is_reported_as_such(self, tmp_path, caplog):
+        # A corrupt best.onnx breaks the gatekeeper permanently: nothing
+        # rewrites best.onnx except a promotion, and promotions run through
+        # the evaluation this failure aborts. It must not read as one more
+        # generic "Evaluation failed".
+        def loader(path, temperature):
+            if Path(path).name == "best.onnx":
+                raise ValueError("invalid ONNX protobuf")
+            return StubPolicy(path, temperature)
+
+        runner = make_runner(
+            tmp_path, env_id="tictactoe", solver=None, policy_loader=loader
+        )
+        history = []
+
+        with caplog.at_level(logging.ERROR):
+            result = runner.run(iteration=2, eval_history=history)
+
+        assert result[:2] == (None, None)
+        assert history == []
+        assert "could not be loaded" in caplog.text
+        assert "no promotion decision was made" in caplog.text
+        assert "invalid ONNX protobuf" in caplog.text  # traceback preserved
+
+    def test_unloadable_candidate_model_does_not_promote(self, tmp_path):
+        def loader(path, temperature):
+            raise ValueError("invalid ONNX protobuf")
+
+        runner = make_runner(
+            tmp_path, env_id="tictactoe", solver=None, policy_loader=loader
+        )
+
+        result = runner.run(iteration=2, eval_history=[])
+
+        assert result[:2] == (None, None)
+        assert runner.best_model_iteration is None
+
     def test_promote_without_latest_model_keeps_state(self, tmp_path):
         runner = make_runner(tmp_path)
         runner.best_model_iteration = 3

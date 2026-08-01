@@ -16,7 +16,7 @@ from ..protocols import (
 )
 from .config import LoopConfig
 from .eval_reporting import EvalReportingMixin
-from .promotion import PromotionMixin, should_promote
+from .promotion import ModelLoadError, PromotionMixin, should_promote
 
 if TYPE_CHECKING:
     from ..wandb_logger import WandbLogger
@@ -87,6 +87,18 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
         self._promotion_fallback_warned: bool = False
         self._load_best_model_info()
 
+    def _load_policy(self, model_path, temperature: float) -> PolicyLike:
+        """Load one model through the injected loader.
+
+        Wraps whatever the host's loader raises in :class:`ModelLoadError` so
+        an unloadable model file is distinguishable from a match that failed
+        to play -- see the handlers in :meth:`run`.
+        """
+        try:
+            return self._policy_loader(str(model_path), temperature)
+        except Exception as e:
+            raise ModelLoadError(f"Could not load model {model_path}: {e}") from e
+
     def _solver_enabled(self) -> bool:
         """Solver eval runs only for connect4, when configured and healthy."""
         return (
@@ -109,7 +121,7 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
         try:
             if self._solver_scorer is None:
                 self._solver_scorer = self._solver.make_scorer()
-            model = self._policy_loader(str(model_path), 0.0)
+            model = self._load_policy(model_path, 0.0)
             results = self._solver.evaluate(
                 model=model,
                 opponent=self._baseline_policy_factory(),
@@ -169,9 +181,7 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
             f"Evaluating vs best model (iter {self.best_model_iteration}) "
             f"- {self.config.eval_games} games..."
         )
-        best_policy = self._policy_loader(
-            str(self.config.best_model_path), EVAL_TEMPERATURE
-        )
+        best_policy = self._load_policy(self.config.best_model_path, EVAL_TEMPERATURE)
 
         vs_best_results = self._run_eval(
             player1=current_policy,
@@ -265,7 +275,7 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
         game_config = self._game_config_getter(self.config.env_id)
 
         try:
-            current_policy = self._policy_loader(str(model_path), EVAL_TEMPERATURE)
+            current_policy = self._load_policy(model_path, EVAL_TEMPERATURE)
 
             # Solver scoring (connect4 only) runs before the promotion
             # decision so the candidate's rate can drive it and gets
@@ -309,6 +319,19 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
 
             return vs_best_win_rate, vs_best_draw_rate, elapsed
 
+        except ModelLoadError:
+            # Distinct from a failed match: a model file that will not load
+            # stays broken, so this repeats every iteration and the gatekeeper
+            # is out of action until someone acts on it. Kept fail-soft (the
+            # loop must not die over metrics) but named so it is greppable and
+            # actionable rather than one more "Evaluation failed".
+            logger.exception(
+                "Evaluation skipped: a model file could not be loaded, so no "
+                "promotion decision was made. This will repeat every iteration "
+                f"until it is resolved -- check {self.config.latest_model_path} "
+                f"and {self.config.best_model_path}."
+            )
+            return None, None, time.time() - start_time
         except Exception as e:
             logger.exception(f"Evaluation failed: {e}")
             return None, None, time.time() - start_time

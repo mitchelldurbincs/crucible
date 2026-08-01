@@ -6,7 +6,11 @@ surface the mixin documents (in Cartridge2 that host is ``EvalRunner``).
 """
 
 import json
+from pathlib import Path
 
+import pytest
+
+from crucible import atomic_io
 from crucible.orchestrator.config import LoopConfig
 from crucible.orchestrator.promotion import PromotionMixin, should_promote
 
@@ -125,6 +129,43 @@ class TestBestModelInfo:
         reloaded = PromotionHost(host.config)
         assert reloaded.best_solver_rate == 0.611
         assert reloaded.best_model_iteration == 7
+
+    def test_failed_promotion_leaves_previous_best_model_intact(
+        self, tmp_path, monkeypatch
+    ):
+        # A plain shutil.copy that dies partway leaves best.onnx truncated,
+        # and nothing else ever rewrites best.onnx -- the gatekeeper would be
+        # dead for the rest of the run with no way to recover automatically.
+        host = make_host(tmp_path)
+        host.config.latest_model_path.write_bytes(b"NEW-MODEL-BYTES")
+        host.config.best_model_path.write_bytes(b"OLD-MODEL-BYTES")
+
+        def half_copy(src, dst, *args, **kwargs):
+            Path(dst).write_bytes(b"NEW-MOD")  # truncated
+            raise OSError("no space left on device")
+
+        monkeypatch.setattr(atomic_io.shutil, "copy2", half_copy)
+
+        with pytest.raises(OSError, match="no space left"):
+            host.promote_to_best(7, 0.62)
+
+        assert host.config.best_model_path.read_bytes() == b"OLD-MODEL-BYTES"
+        assert set(p.name for p in host.config.models_dir.iterdir()) == {
+            "latest.onnx",
+            "best.onnx",
+        }
+
+    def test_failed_info_write_leaves_previous_info_intact(self, tmp_path):
+        host = make_host(tmp_path)
+        host.promote_to_best(3, 0.9)
+        good = host.config.best_model_info_path.read_text()
+
+        # Serialization fails partway through writing the new metadata.
+        with pytest.raises(TypeError):
+            host.promote_to_best(9, object())
+
+        assert host.config.best_model_info_path.read_text() == good
+        assert json.loads(good)["iteration"] == 3
 
     def test_legacy_info_loads_with_none_rate(self, tmp_path):
         host = make_host(tmp_path)
