@@ -148,33 +148,33 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
         """Get the iteration number of the current best model."""
         return self.best_model_iteration
 
-    def _evaluate_vs_best(
+    def _decide_vs_best(
         self,
-        iteration: int,
         current_policy,
         game_config,
         candidate_solver_rate: float | None,
         promotion_metric: str,
     ) -> tuple[float, float, bool]:
-        """Run the gatekeeper evaluation and apply the promotion decision.
+        """Run the gatekeeper evaluation and return the promotion verdict.
+
+        Deliberately does **not** promote. Deciding and applying are split so
+        the caller can finish every evaluation and build the eval record
+        before anything durable changes -- see :meth:`run`. The one durable
+        write reachable from here is ``_ensure_best_solver_rate``'s backfill,
+        which records a fact about the *existing* best model and is true
+        regardless of how this decision goes.
 
         The very first evaluation has no best model to play against: the
-        candidate is promoted unconditionally and credited with a 100% win
-        rate. Otherwise the candidate plays against best.onnx and
+        candidate is credited with a 100% win rate and promoted
+        unconditionally. Otherwise the candidate plays against best.onnx and
         ``should_promote`` decides using the effective promotion metric.
 
         Returns:
-            Tuple of (win_rate_vs_best, draw_rate_vs_best, became_new_best).
+            Tuple of (win_rate_vs_best, draw_rate_vs_best, promote).
         """
         if not self.config.best_model_path.exists():
             # First iteration: current becomes best
-            logger.info("No best model yet - promoting current model to best")
-            self.promote_to_best(
-                iteration,
-                1.0,
-                solver_rate=candidate_solver_rate,
-                metric=promotion_metric,
-            )
+            logger.info("No best model yet - current model will become best")
             return 1.0, 0.0, True
 
         logger.info(
@@ -216,13 +216,6 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
             margin=self.config.promotion_margin,
         )
         logger.info(f"Promotion decision: {reason}")
-        if promote:
-            self.promote_to_best(
-                iteration,
-                vs_best_win_rate,
-                solver_rate=candidate_solver_rate,
-                metric=promotion_metric,
-            )
         return vs_best_win_rate, vs_best_draw_rate, promote
 
     def _evaluate_vs_random(
@@ -286,22 +279,20 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
             )
             promotion_metric = self._effective_promotion_metric()
 
-            vs_best_win_rate, vs_best_draw_rate, became_new_best = (
-                self._evaluate_vs_best(
-                    iteration,
-                    current_policy,
-                    game_config,
-                    candidate_solver_rate=candidate_solver_rate,
-                    promotion_metric=promotion_metric,
-                )
+            vs_best_win_rate, vs_best_draw_rate, became_new_best = self._decide_vs_best(
+                current_policy,
+                game_config,
+                candidate_solver_rate=candidate_solver_rate,
+                promotion_metric=promotion_metric,
             )
 
             vs_random_win_rate, vs_random_draw_rate = self._evaluate_vs_random(
                 current_policy, game_config
             )
 
-            elapsed = time.time() - start_time
-
+            # Built before the promotion is applied, so
+            # ``vs_best_opponent_iteration`` names the model actually played
+            # against rather than the candidate that is about to replace it.
             eval_record = self._build_eval_record(
                 iteration,
                 vs_best_win_rate=vs_best_win_rate,
@@ -312,12 +303,25 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
                 solver_results=solver_results,
                 promotion_metric=promotion_metric,
             )
-            eval_history.append(eval_record)
 
+            # Promotion is the last durable act. Every evaluation has now
+            # succeeded and the record describing this decision exists, so a
+            # failure after this point cannot leave a promoted best.onnx that
+            # nothing accounts for -- and a failure before it leaves the
+            # previous best model untouched.
+            if became_new_best:
+                self.promote_to_best(
+                    iteration,
+                    vs_best_win_rate,
+                    solver_rate=candidate_solver_rate,
+                    metric=promotion_metric,
+                )
+
+            eval_history.append(eval_record)
             self._append_solver_history(solver_results, iteration)
             self._log_eval_to_wandb(eval_record, solver_results)
 
-            return vs_best_win_rate, vs_best_draw_rate, elapsed
+            return vs_best_win_rate, vs_best_draw_rate, time.time() - start_time
 
         except ModelLoadError:
             # Distinct from a failed match: a model file that will not load
