@@ -21,6 +21,22 @@ logger = logging.getLogger(__name__)
 # of the runner's own log lines.
 output_logger = logging.getLogger(__name__ + ".output")
 
+# Shutdown escalates SIGTERM -> SIGKILL. An actor that ignores SIGTERM must
+# not be left running: it keeps writing self-play transitions into the shared
+# replay buffer, so a restarted run would train on a mix of its own fresh
+# data and the orphan's stale-model data -- the exact mixing the synchronized
+# loop exists to prevent.
+TERMINATE_GRACE_SECONDS = 5.0
+KILL_GRACE_SECONDS = 2.0
+
+# Relay threads end at EOF, which the OS guarantees once the child is gone,
+# so this bounds only the pathological case of a leaked pipe held open by a
+# grandchild process.
+OUTPUT_DRAIN_SECONDS = 10.0
+
+# How often the wait loop re-checks process state and the shutdown flag.
+POLL_INTERVAL_SECONDS = 0.1
+
 
 class _ActorProcess(NamedTuple):
     """A spawned actor subprocess plus its episode quota and log label."""
@@ -56,6 +72,19 @@ class ActorRunner:
         self._shutdown_check = shutdown_check or (lambda: False)
         self._actor_binary: Path | None = None
         self._binary_candidates = list(binary_candidates) if binary_candidates else []
+        # Actor ids from the most recent run() that could not be stopped.
+        # Non-empty means processes may still be writing to the replay buffer.
+        self._orphaned_actor_ids: tuple[str, ...] = ()
+
+    @property
+    def orphaned_actor_ids(self) -> tuple[str, ...]:
+        """Actors from the last run() that survived SIGTERM and SIGKILL.
+
+        Empty in the normal case. Non-empty means processes may still be
+        generating episodes into the shared replay buffer, which a host
+        should surface before allowing another run to start.
+        """
+        return self._orphaned_actor_ids
 
     def _auto_detect_candidates(self) -> list[Path]:
         """Locations to search for the actor binary (constructor-injected)."""
@@ -142,13 +171,73 @@ class ActorRunner:
 
     @staticmethod
     def _stream_output(proc: subprocess.Popen, actor_id: str) -> None:
-        """Relay one actor's combined stdout/stderr to output_logger, line-prefixed."""
-        while True:
-            line = proc.stdout.readline()
-            if not line and proc.poll() is not None:
-                break
-            if line:
+        """Relay one actor's combined stdout/stderr to output_logger, line-prefixed.
+
+        Iteration ends at EOF, which is the only condition that matters: a
+        text pipe returns "" from a read solely at EOF. The previous
+        ``not line and proc.poll() is not None`` guard meant a child that
+        closed stdout while still running spun this thread on empty reads.
+        Closing the pipe here releases the descriptor deterministically.
+        """
+        with proc.stdout:
+            for line in proc.stdout:
                 output_logger.info(f"[{actor_id}] {line.rstrip()}")
+
+    @staticmethod
+    def _stop(actor: _ActorProcess) -> bool:
+        """Stop one actor, escalating SIGTERM -> SIGKILL.
+
+        Returns True if the process is gone. ``wait`` raises TimeoutExpired
+        rather than returning, so without catching it here a hung actor used
+        to abort the whole shutdown path and get abandoned.
+        """
+        for signal_name, stop, grace in (
+            ("SIGTERM", actor.process.terminate, TERMINATE_GRACE_SECONDS),
+            ("SIGKILL", actor.process.kill, KILL_GRACE_SECONDS),
+        ):
+            try:
+                stop()
+                actor.process.wait(timeout=grace)
+                return True
+            except subprocess.TimeoutExpired:
+                logger.warning(
+                    f"{actor.actor_id} did not exit within {grace:.0f}s of "
+                    f"{signal_name}"
+                )
+            except OSError as e:
+                # Already reaped, or we cannot signal it; poll() below decides.
+                logger.debug(f"Signalling {actor.actor_id} failed: {e}")
+                break
+        return actor.process.poll() is not None
+
+    def _terminate_all(self, processes: list[_ActorProcess]) -> list[str]:
+        """Stop every still-running actor; return the ids of any that survived."""
+        survivors = [actor.actor_id for actor in processes if not self._stop(actor)]
+        if survivors:
+            logger.error(
+                f"Actor(s) {', '.join(survivors)} survived SIGTERM and SIGKILL and "
+                "may still be running. A surviving actor keeps writing transitions "
+                "into the shared replay buffer, so the next run would train on a "
+                "mix of fresh and stale-model data: stop them before restarting."
+            )
+        return survivors
+
+    @staticmethod
+    def _drain_output(threads: list[threading.Thread]) -> None:
+        """Wait for the relay threads to finish streaming.
+
+        Only safe once every child is gone -- EOF is what ends these threads.
+        Called then, the timeout is a backstop rather than the normal exit,
+        so a failing actor's last lines (the diagnostically valuable ones)
+        are no longer cut off by a one-second join.
+        """
+        for thread in threads:
+            thread.join(timeout=OUTPUT_DRAIN_SECONDS)
+            if thread.is_alive():
+                logger.warning(
+                    "An actor output relay did not finish within "
+                    f"{OUTPUT_DRAIN_SECONDS:.0f}s; some actor output may be missing"
+                )
 
     def run(
         self, num_episodes: int, iteration: int, trace_id: str | None = None
@@ -180,6 +269,10 @@ class ActorRunner:
 
         start_time = time.time()
         processes: list[_ActorProcess] = []
+        # Declared before the try so the failure path can clean up whatever
+        # was started before the exception.
+        threads: list[threading.Thread] = []
+        self._orphaned_actor_ids = ()
 
         try:
             # Spawn all actors
@@ -216,7 +309,6 @@ class ActorRunner:
                 logger.info(f"Started {actor_id} for {episodes_for_actor} episodes")
 
             # Stream output from all actors using threads
-            threads = []
             for actor in processes:
                 t = threading.Thread(
                     target=self._stream_output,
@@ -231,10 +323,8 @@ class ActorRunner:
             while processes:
                 if self._shutdown_check():
                     logger.warning("Shutdown requested, terminating actors...")
-                    for actor in processes:
-                        actor.process.terminate()
-                    for actor in processes:
-                        actor.process.wait(timeout=5)
+                    self._orphaned_actor_ids = tuple(self._terminate_all(processes))
+                    self._drain_output(threads)
                     return False, time.time() - start_time
 
                 # Check which processes are done
@@ -253,11 +343,12 @@ class ActorRunner:
                 processes = still_running
 
                 if processes:
-                    time.sleep(0.1)
+                    time.sleep(POLL_INTERVAL_SECONDS)
 
-            # Wait for output threads to finish
-            for t in threads:
-                t.join(timeout=1.0)
+            # Every child has exited, so the relay threads are at EOF and this
+            # completes promptly. Draining here rather than abandoning the
+            # threads is what keeps a failing actor's final lines.
+            self._drain_output(threads)
 
             elapsed = time.time() - start_time
 
@@ -267,11 +358,6 @@ class ActorRunner:
 
         except Exception:
             logger.exception("Actor(s) failed")
-            # Clean up any running processes
-            for actor in processes:
-                try:
-                    actor.process.terminate()
-                    actor.process.wait(timeout=2)
-                except Exception:
-                    pass
+            self._orphaned_actor_ids = tuple(self._terminate_all(processes))
+            self._drain_output(threads)
             return False, time.time() - start_time
