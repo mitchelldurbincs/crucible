@@ -16,11 +16,12 @@ from .eval_reporting import EvalReportingMixin
 from .eval_runner import EVAL_TEMPERATURE, EvalRunner
 from .orchestrator import Orchestrator, TrainSpec
 from .promotion import PromotionMixin, should_promote
-from .stats_manager import StatsManager
+from .stats_manager import CorruptStateError, StatsManager
 
 __all__ = [
     "EVAL_TEMPERATURE",
     "ActorRunner",
+    "CorruptStateError",
     "EvalReportingMixin",
     "EvalRunner",
     "IterationStats",
