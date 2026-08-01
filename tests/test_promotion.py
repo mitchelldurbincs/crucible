@@ -6,6 +6,7 @@ surface the mixin documents (in Cartridge2 that host is ``EvalRunner``).
 """
 
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -166,6 +167,52 @@ class TestBestModelInfo:
 
         assert host.config.best_model_info_path.read_text() == good
         assert json.loads(good)["iteration"] == 3
+
+    def test_merge_preserves_existing_fields(self, tmp_path):
+        host = make_host(tmp_path)
+        host.promote_to_best(7, 0.62, metric="win_rate")
+
+        host._merge_best_model_info({"solver_value_optimal_rate": 0.61})
+
+        data = json.loads(host.config.best_model_info_path.read_text())
+        assert data["solver_value_optimal_rate"] == 0.61
+        assert data["iteration"] == 7  # not clobbered
+        assert data["win_rate_when_promoted"] == 0.62
+        assert data["promotion_metric"] == "win_rate"
+
+    def test_merge_refuses_to_overwrite_an_unreadable_file(self, tmp_path, caplog):
+        # The old code reset to {} on a read failure and wrote that back, so a
+        # truncated best_model.json became {"solver_value_optimal_rate": x} --
+        # losing `iteration`, which is what tells the next run which model
+        # best.onnx is.
+        host = make_host(tmp_path)
+        damaged = '{"iteration": 7, "win_rate_when_promoted": 0.9, '
+        host.config.best_model_info_path.write_text(damaged)
+
+        with caplog.at_level(logging.ERROR):
+            host._merge_best_model_info({"solver_value_optimal_rate": 0.61})
+
+        assert host.config.best_model_info_path.read_text() == damaged
+        assert "could not be read" in caplog.text
+
+    def test_merge_refuses_a_non_object_payload(self, tmp_path, caplog):
+        host = make_host(tmp_path)
+        host.config.best_model_info_path.write_text("[1, 2, 3]")
+
+        with caplog.at_level(logging.ERROR):
+            host._merge_best_model_info({"solver_value_optimal_rate": 0.61})
+
+        assert host.config.best_model_info_path.read_text() == "[1, 2, 3]"
+        assert "expected a JSON object" in caplog.text
+
+    def test_merge_creates_the_file_when_absent(self, tmp_path):
+        host = make_host(tmp_path)
+        assert not host.config.best_model_info_path.exists()
+
+        host._merge_best_model_info({"solver_value_optimal_rate": 0.61})
+
+        data = json.loads(host.config.best_model_info_path.read_text())
+        assert data == {"solver_value_optimal_rate": 0.61}
 
     def test_legacy_info_loads_with_none_rate(self, tmp_path):
         host = make_host(tmp_path)

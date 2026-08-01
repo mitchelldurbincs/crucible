@@ -178,6 +178,37 @@ class PromotionMixin:
             return "win_rate"
         return metric
 
+    def _merge_best_model_info(self, updates: dict) -> None:
+        """Merge fields into best_model.json, preserving everything already there.
+
+        If the file exists but cannot be read, nothing is written. Replacing
+        it with just ``updates`` would drop ``iteration`` -- the field that
+        tells the next run which model best.onnx actually is -- and would
+        destroy the evidence needed to diagnose whatever damaged it. The
+        in-memory value stays correct for the current run either way.
+        """
+        path = self.config.best_model_info_path
+        data: dict = {}
+        if path.exists():
+            try:
+                with open(path) as f:
+                    data = json.load(f)
+            except Exception as e:
+                logger.error(
+                    f"Not updating {path}: it exists but could not be read ({e}). "
+                    "Leaving it untouched rather than overwriting it with partial "
+                    "metadata; repair or remove it to restore best-model tracking."
+                )
+                return
+            if not isinstance(data, dict):
+                logger.error(
+                    f"Not updating {path}: expected a JSON object, found "
+                    f"{type(data).__name__}. Leaving it untouched."
+                )
+                return
+        data.update(updates)
+        _write_json(path, data)
+
     def _ensure_best_solver_rate(self, game_config) -> float | None:
         """Backfill the best model's solver rate for legacy best_model.json.
 
@@ -195,17 +226,9 @@ class PromotionMixin:
             return None
 
         self.best_solver_rate = best_results.overall.value_optimal_rate
-        # Preserve existing metadata fields while adding the rate.
-        data = {}
-        if self.config.best_model_info_path.exists():
-            try:
-                with open(self.config.best_model_info_path) as f:
-                    data = json.load(f)
-            except Exception:
-                data = {}
-        data["solver_value_optimal_rate"] = self.best_solver_rate
-        with open(self.config.best_model_info_path, "w") as f:
-            json.dump(data, f, indent=2)
+        self._merge_best_model_info(
+            {"solver_value_optimal_rate": self.best_solver_rate}
+        )
         logger.info(
             f"Best model solver value-optimal rate: {self.best_solver_rate:.1%}"
         )
