@@ -5,10 +5,13 @@ Written TDD-first against the public surface of Cartridge2's
 was copied into crucible.
 """
 
+import os
+import stat
 from pathlib import Path
 
 import pytest
 
+from crucible import atomic_io
 from crucible.atomic_io import atomic_copy, atomic_write
 
 
@@ -62,6 +65,29 @@ class TestAtomicWrite:
         assert dest.read_text() == "old"
         assert entries(tmp_path) == {"out.txt"}
 
+    def test_contents_are_fsynced_before_the_rename(self, tmp_path, monkeypatch):
+        # Ordering is the whole point: fsync after os.replace would leave a
+        # window where the new name is durable but its contents are not, so
+        # a power loss yields a correctly-named empty file.
+        order = []
+        real_fsync, real_replace = os.fsync, os.replace
+        monkeypatch.setattr(
+            atomic_io.os, "fsync", lambda fd: order.append("fsync") or real_fsync(fd)
+        )
+        monkeypatch.setattr(
+            atomic_io.os,
+            "replace",
+            lambda a, b: order.append("replace") or real_replace(a, b),
+        )
+        dest = tmp_path / "out.txt"
+
+        atomic_write(dest, lambda temp: Path(temp).write_text("payload"))
+
+        assert order[0] == "fsync"
+        assert "replace" in order
+        assert order.index("fsync") < order.index("replace")
+        assert dest.read_text() == "payload"
+
     def test_writer_exception_on_new_dest_leaves_nothing_behind(self, tmp_path):
         dest = tmp_path / "out.txt"
 
@@ -73,6 +99,63 @@ class TestAtomicWrite:
             atomic_write(dest, write)
         assert not dest.exists()
         assert entries(tmp_path) == set()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+class TestPermissions:
+    """A destination must not silently become owner-only.
+
+    mkstemp creates its temp file 0600, so without an explicit chmod every
+    atomic_write would downgrade the file it replaces -- which breaks any
+    other process reading these files (the web frontend reads stats.json).
+    """
+
+    def test_existing_dest_keeps_its_mode(self, tmp_path):
+        dest = tmp_path / "out.txt"
+        dest.write_text("old")
+        os.chmod(dest, 0o644)
+
+        atomic_write(dest, lambda temp: Path(temp).write_text("new"))
+
+        assert stat.S_IMODE(dest.stat().st_mode) == 0o644
+
+    def test_unusual_dest_mode_is_preserved(self, tmp_path):
+        dest = tmp_path / "out.txt"
+        dest.write_text("old")
+        os.chmod(dest, 0o640)
+
+        atomic_write(dest, lambda temp: Path(temp).write_text("new"))
+
+        assert stat.S_IMODE(dest.stat().st_mode) == 0o640
+
+    def test_new_dest_matches_plain_open(self, tmp_path):
+        # A file created by atomic_write must land on the same mode that
+        # open(dest, "w") would have produced, so switching a writer over to
+        # atomic_write never changes who can read the result.
+        reference = tmp_path / "reference.txt"
+        with open(reference, "w") as f:
+            f.write("x")
+        dest = tmp_path / "out.txt"
+
+        atomic_write(dest, lambda temp: Path(temp).write_text("x"))
+
+        assert stat.S_IMODE(dest.stat().st_mode) == stat.S_IMODE(
+            reference.stat().st_mode
+        )
+
+    def test_atomic_copy_uses_dest_mode_not_source_mode(self, tmp_path):
+        # atomic_write and atomic_copy must agree; copy2 would otherwise
+        # carry the source's mode across.
+        src = tmp_path / "src.bin"
+        src.write_bytes(b"payload")
+        os.chmod(src, 0o600)
+        dest = tmp_path / "dest.bin"
+        dest.write_bytes(b"stale")
+        os.chmod(dest, 0o644)
+
+        atomic_copy(src, dest)
+
+        assert stat.S_IMODE(dest.stat().st_mode) == 0o644
 
 
 class TestAtomicCopy:
