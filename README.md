@@ -14,7 +14,23 @@ interfaces in `crucible.protocols`.
 ```bash
 pip install -e .           # library only, no runtime deps
 pip install -e ".[wandb]"  # + Weights & Biases logging support
+pip install -e ".[dev]"    # + pytest/ruff/black (what CI runs)
 ```
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+pytest              # 180+ tests, ~1s, no network or database required
+ruff check .
+black --check .
+```
+
+CI (`.github/workflows/ci.yml`) runs the suite on Python 3.10-3.13 plus
+Windows, and the lint/format gates once. The `PROTOCOL_MEMBERS` registry in
+`tests/test_protocols.py` is what makes a seam change fail the suite, so a
+green CI run is the check that this package's contract with its consumers
+still holds.
 
 ## Seam surface
 
