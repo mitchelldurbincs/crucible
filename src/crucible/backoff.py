@@ -44,7 +44,14 @@ def wait_with_backoff(
     start_time = time.time()
     wait_count = 0
     sleep_interval = interval
-    max_interval = max_wait if max_wait > 0 else MAX_BACKOFF_INTERVAL
+    # MAX_BACKOFF_INTERVAL applies whether or not the wait is bounded. It
+    # previously did not: with max_wait > 0 the cap became max_wait itself, so
+    # the default 2s/300s pair slept 2, 4, 8, 16, 32, 64, 128 -- a condition
+    # satisfied at t=130s went unnoticed until t=254s. Capping costs extra
+    # condition_fn calls on long waits.
+    max_interval = (
+        min(MAX_BACKOFF_INTERVAL, max_wait) if max_wait > 0 else MAX_BACKOFF_INTERVAL
+    )
 
     while not condition_fn():
         elapsed = time.time() - start_time

@@ -9,6 +9,7 @@ Python file as ``cmd[0]``; a Windows ``.cmd`` / POSIX shebang script can.)
 
 import logging
 import os
+import subprocess
 import sys
 import time
 
@@ -25,12 +26,20 @@ from crucible.orchestrator.config import LoopConfig
 # identical, including an empty env_<id> file when CARTRIDGE_TRACE_ID is unset.
 _FAKE_ACTOR_STUB = """\
 import os
+import signal
 import sys
 import time
 
 RECORD_DIR = {record_dir!r}
 EXIT_CODE = {exit_code}
 SLEEP_SECS = {sleep_secs}
+IGNORE_SIGTERM = {ignore_sigterm}
+CHATTY_LINES = {chatty_lines}
+
+if IGNORE_SIGTERM:
+    # Stands in for an actor wedged in an uninterruptible section: it must be
+    # SIGKILLed rather than abandoned as an orphan.
+    signal.signal(signal.SIGTERM, lambda *a: None)
 
 actor_id = "unknown"
 args = sys.argv[1:]
@@ -45,13 +54,18 @@ with open(os.path.join(RECORD_DIR, "env_" + actor_id), "w") as f:
 
 print("fake actor " + actor_id + " running", flush=True)
 
+for i in range(CHATTY_LINES):
+    print("line-" + str(i), flush=True)
+
 if SLEEP_SECS:
     time.sleep(SLEEP_SECS)
 sys.exit(EXIT_CODE)
 """
 
 
-def make_fake_actor(tmp_path, exit_code=0, sleep_secs=0.0):
+def make_fake_actor(
+    tmp_path, exit_code=0, sleep_secs=0.0, ignore_sigterm=False, chatty_lines=0
+):
     """A stand-in actor executable that records its argv and env, then exits.
 
     Writes one file per --actor-id under <tmp_path>/runs: args_<id> holds the
@@ -72,6 +86,8 @@ def make_fake_actor(tmp_path, exit_code=0, sleep_secs=0.0):
             record_dir=str(record_dir),
             exit_code=exit_code,
             sleep_secs=sleep_secs,
+            ignore_sigterm=ignore_sigterm,
+            chatty_lines=chatty_lines,
         )
     )
 
@@ -307,3 +323,103 @@ class TestActorRunnerRun:
 
         assert success is False
         assert time.time() - start < 10  # terminated, not waited out
+        assert runner.orphaned_actor_ids == ()
+
+    def test_final_output_is_not_cut_off_by_the_join(self, tmp_path, caplog):
+        # A failing actor's last lines are the diagnostically valuable ones,
+        # and they arrive exactly as the process exits. Abandoning the relay
+        # threads after a fixed 1s join could drop them.
+        runner, _ = make_actor_runner(tmp_path, exit_code=3, chatty_lines=200)
+
+        with caplog.at_level(
+            logging.INFO, logger=actor_runner_module.output_logger.name
+        ):
+            success, _ = runner.run(num_episodes=1, iteration=1)
+
+        assert success is False
+        relayed = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == actor_runner_module.output_logger.name
+        ]
+        assert "[actor-1] line-199" in relayed  # the very last line survived
+
+
+class TestShutdownEscalation:
+    """SIGTERM alone is not enough: an actor that ignores it must be killed."""
+
+    def test_actor_ignoring_sigterm_is_killed(self, tmp_path, monkeypatch):
+        # Previously wait(timeout=5) raised TimeoutExpired, which escaped into
+        # the generic handler, logged "Actor(s) failed" with a traceback, and
+        # left the process running -- an orphan writing stale-model
+        # transitions into the shared replay buffer.
+        monkeypatch.setattr(actor_runner_module, "TERMINATE_GRACE_SECONDS", 0.5)
+        runner, _ = make_actor_runner(
+            tmp_path, sleep_secs=30, ignore_sigterm=True, shutdown_check=lambda: True
+        )
+
+        start = time.time()
+        success, _ = runner.run(num_episodes=1, iteration=1)
+
+        assert success is False
+        assert time.time() - start < 20  # killed, not waited out
+        assert runner.orphaned_actor_ids == ()  # SIGKILL got it
+
+    def test_intentional_shutdown_logs_no_traceback(
+        self, tmp_path, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(actor_runner_module, "TERMINATE_GRACE_SECONDS", 0.5)
+        runner, _ = make_actor_runner(
+            tmp_path, sleep_secs=30, ignore_sigterm=True, shutdown_check=lambda: True
+        )
+
+        with caplog.at_level(logging.WARNING, logger=actor_runner_module.logger.name):
+            runner.run(num_episodes=1, iteration=1)
+
+        assert "Shutdown requested" in caplog.text
+        assert "Actor(s) failed" not in caplog.text
+        assert "Traceback" not in caplog.text
+
+    def test_survivor_is_reported_not_silently_abandoned(self, tmp_path, caplog):
+        # Simulate a process that outlives both signals. The run must say so:
+        # a surviving actor keeps polluting the replay buffer.
+        runner, _ = make_actor_runner(
+            tmp_path, sleep_secs=30, shutdown_check=lambda: True
+        )
+
+        class Unkillable:
+            returncode = None
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                raise subprocess.TimeoutExpired("actor", timeout)
+
+            def poll(self):
+                return None
+
+        real_popen = actor_runner_module.subprocess.Popen
+
+        def fake_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            proc.terminate()
+            proc.wait()
+            unkillable = Unkillable()
+            unkillable.stdout = proc.stdout
+            return unkillable
+
+        actor_runner_module.subprocess.Popen = fake_popen
+        try:
+            with caplog.at_level(logging.ERROR, logger=actor_runner_module.logger.name):
+                success, _ = runner.run(num_episodes=1, iteration=1)
+        finally:
+            actor_runner_module.subprocess.Popen = real_popen
+
+        assert success is False
+        assert runner.orphaned_actor_ids == ("actor-1",)
+        assert "survived SIGTERM and SIGKILL" in caplog.text
+        assert "replay buffer" in caplog.text

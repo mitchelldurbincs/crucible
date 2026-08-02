@@ -17,6 +17,9 @@ dependencies = []
 
 [project.optional-dependencies]
 wandb = ["wandb>=0.16"]
+# Everything CI runs. Kept in-tree so `pip install -e ".[dev]" && pytest` is
+# the single documented path from a clean checkout to a green suite.
+dev = ["pytest>=7", "ruff>=0.5", "black>=24"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

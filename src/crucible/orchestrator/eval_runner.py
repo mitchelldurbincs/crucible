@@ -16,7 +16,7 @@ from ..protocols import (
 )
 from .config import LoopConfig
 from .eval_reporting import EvalReportingMixin
-from .promotion import PromotionMixin, should_promote
+from .promotion import ModelLoadError, PromotionMixin, should_promote
 
 if TYPE_CHECKING:
     from ..wandb_logger import WandbLogger
@@ -87,6 +87,18 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
         self._promotion_fallback_warned: bool = False
         self._load_best_model_info()
 
+    def _load_policy(self, model_path, temperature: float) -> PolicyLike:
+        """Load one model through the injected loader.
+
+        Wraps whatever the host's loader raises in :class:`ModelLoadError` so
+        an unloadable model file is distinguishable from a match that failed
+        to play -- see the handlers in :meth:`run`.
+        """
+        try:
+            return self._policy_loader(str(model_path), temperature)
+        except Exception as e:
+            raise ModelLoadError(f"Could not load model {model_path}: {e}") from e
+
     def _solver_enabled(self) -> bool:
         """Solver eval runs only for connect4, when configured and healthy."""
         return (
@@ -109,7 +121,7 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
         try:
             if self._solver_scorer is None:
                 self._solver_scorer = self._solver.make_scorer()
-            model = self._policy_loader(str(model_path), 0.0)
+            model = self._load_policy(model_path, 0.0)
             results = self._solver.evaluate(
                 model=model,
                 opponent=self._baseline_policy_factory(),
@@ -136,42 +148,40 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
         """Get the iteration number of the current best model."""
         return self.best_model_iteration
 
-    def _evaluate_vs_best(
+    def _decide_vs_best(
         self,
-        iteration: int,
         current_policy,
         game_config,
         candidate_solver_rate: float | None,
         promotion_metric: str,
     ) -> tuple[float, float, bool]:
-        """Run the gatekeeper evaluation and apply the promotion decision.
+        """Run the gatekeeper evaluation and return the promotion verdict.
+
+        Deliberately does **not** promote. Deciding and applying are split so
+        the caller can finish every evaluation and build the eval record
+        before anything durable changes -- see :meth:`run`. The one durable
+        write reachable from here is ``_ensure_best_solver_rate``'s backfill,
+        which records a fact about the *existing* best model and is true
+        regardless of how this decision goes.
 
         The very first evaluation has no best model to play against: the
-        candidate is promoted unconditionally and credited with a 100% win
-        rate. Otherwise the candidate plays against best.onnx and
+        candidate is credited with a 100% win rate and promoted
+        unconditionally. Otherwise the candidate plays against best.onnx and
         ``should_promote`` decides using the effective promotion metric.
 
         Returns:
-            Tuple of (win_rate_vs_best, draw_rate_vs_best, became_new_best).
+            Tuple of (win_rate_vs_best, draw_rate_vs_best, promote).
         """
         if not self.config.best_model_path.exists():
             # First iteration: current becomes best
-            logger.info("No best model yet - promoting current model to best")
-            self.promote_to_best(
-                iteration,
-                1.0,
-                solver_rate=candidate_solver_rate,
-                metric=promotion_metric,
-            )
+            logger.info("No best model yet - current model will become best")
             return 1.0, 0.0, True
 
         logger.info(
             f"Evaluating vs best model (iter {self.best_model_iteration}) "
             f"- {self.config.eval_games} games..."
         )
-        best_policy = self._policy_loader(
-            str(self.config.best_model_path), EVAL_TEMPERATURE
-        )
+        best_policy = self._load_policy(self.config.best_model_path, EVAL_TEMPERATURE)
 
         vs_best_results = self._run_eval(
             player1=current_policy,
@@ -206,13 +216,6 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
             margin=self.config.promotion_margin,
         )
         logger.info(f"Promotion decision: {reason}")
-        if promote:
-            self.promote_to_best(
-                iteration,
-                vs_best_win_rate,
-                solver_rate=candidate_solver_rate,
-                metric=promotion_metric,
-            )
         return vs_best_win_rate, vs_best_draw_rate, promote
 
     def _evaluate_vs_random(
@@ -265,7 +268,7 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
         game_config = self._game_config_getter(self.config.env_id)
 
         try:
-            current_policy = self._policy_loader(str(model_path), EVAL_TEMPERATURE)
+            current_policy = self._load_policy(model_path, EVAL_TEMPERATURE)
 
             # Solver scoring (connect4 only) runs before the promotion
             # decision so the candidate's rate can drive it and gets
@@ -276,22 +279,20 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
             )
             promotion_metric = self._effective_promotion_metric()
 
-            vs_best_win_rate, vs_best_draw_rate, became_new_best = (
-                self._evaluate_vs_best(
-                    iteration,
-                    current_policy,
-                    game_config,
-                    candidate_solver_rate=candidate_solver_rate,
-                    promotion_metric=promotion_metric,
-                )
+            vs_best_win_rate, vs_best_draw_rate, became_new_best = self._decide_vs_best(
+                current_policy,
+                game_config,
+                candidate_solver_rate=candidate_solver_rate,
+                promotion_metric=promotion_metric,
             )
 
             vs_random_win_rate, vs_random_draw_rate = self._evaluate_vs_random(
                 current_policy, game_config
             )
 
-            elapsed = time.time() - start_time
-
+            # Built before the promotion is applied, so
+            # ``vs_best_opponent_iteration`` names the model actually played
+            # against rather than the candidate that is about to replace it.
             eval_record = self._build_eval_record(
                 iteration,
                 vs_best_win_rate=vs_best_win_rate,
@@ -302,13 +303,39 @@ class EvalRunner(PromotionMixin, EvalReportingMixin):
                 solver_results=solver_results,
                 promotion_metric=promotion_metric,
             )
-            eval_history.append(eval_record)
 
+            # Promotion is the last durable act. Every evaluation has now
+            # succeeded and the record describing this decision exists, so a
+            # failure after this point cannot leave a promoted best.onnx that
+            # nothing accounts for -- and a failure before it leaves the
+            # previous best model untouched.
+            if became_new_best:
+                self.promote_to_best(
+                    iteration,
+                    vs_best_win_rate,
+                    solver_rate=candidate_solver_rate,
+                    metric=promotion_metric,
+                )
+
+            eval_history.append(eval_record)
             self._append_solver_history(solver_results, iteration)
             self._log_eval_to_wandb(eval_record, solver_results)
 
-            return vs_best_win_rate, vs_best_draw_rate, elapsed
+            return vs_best_win_rate, vs_best_draw_rate, time.time() - start_time
 
+        except ModelLoadError:
+            # Distinct from a failed match: a model file that will not load
+            # stays broken, so this repeats every iteration and the gatekeeper
+            # is out of action until someone acts on it. Kept fail-soft (the
+            # loop must not die over metrics) but named so it is greppable and
+            # actionable rather than one more "Evaluation failed".
+            logger.exception(
+                "Evaluation skipped: a model file could not be loaded, so no "
+                "promotion decision was made. This will repeat every iteration "
+                f"until it is resolved -- check {self.config.latest_model_path} "
+                f"and {self.config.best_model_path}."
+            )
+            return None, None, time.time() - start_time
         except Exception as e:
             logger.exception(f"Evaluation failed: {e}")
             return None, None, time.time() - start_time

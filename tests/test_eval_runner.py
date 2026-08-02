@@ -408,6 +408,43 @@ class TestEvalFailurePaths:
         assert elapsed >= 0.0
         assert history == []
 
+    def test_unloadable_best_model_is_reported_as_such(self, tmp_path, caplog):
+        # A corrupt best.onnx breaks the gatekeeper permanently: nothing
+        # rewrites best.onnx except a promotion, and promotions run through
+        # the evaluation this failure aborts. It must not read as one more
+        # generic "Evaluation failed".
+        def loader(path, temperature):
+            if Path(path).name == "best.onnx":
+                raise ValueError("invalid ONNX protobuf")
+            return StubPolicy(path, temperature)
+
+        runner = make_runner(
+            tmp_path, env_id="tictactoe", solver=None, policy_loader=loader
+        )
+        history = []
+
+        with caplog.at_level(logging.ERROR):
+            result = runner.run(iteration=2, eval_history=history)
+
+        assert result[:2] == (None, None)
+        assert history == []
+        assert "could not be loaded" in caplog.text
+        assert "no promotion decision was made" in caplog.text
+        assert "invalid ONNX protobuf" in caplog.text  # traceback preserved
+
+    def test_unloadable_candidate_model_does_not_promote(self, tmp_path):
+        def loader(path, temperature):
+            raise ValueError("invalid ONNX protobuf")
+
+        runner = make_runner(
+            tmp_path, env_id="tictactoe", solver=None, policy_loader=loader
+        )
+
+        result = runner.run(iteration=2, eval_history=[])
+
+        assert result[:2] == (None, None)
+        assert runner.best_model_iteration is None
+
     def test_promote_without_latest_model_keeps_state(self, tmp_path):
         runner = make_runner(tmp_path)
         runner.best_model_iteration = 3
@@ -417,6 +454,80 @@ class TestEvalFailurePaths:
 
         assert runner.best_model_iteration == 3
         assert not runner.config.best_model_info_path.exists()
+
+
+class TestPromotionIsTheLastDurableAct:
+    """Nothing on disk changes until every evaluation has succeeded.
+
+    Promotion used to happen inside the vs-best step, before the vs-random
+    match and before the eval record existed. A failure in between left
+    best.onnx replaced and best_model.json rewritten with nothing recording
+    why -- and stats.json never updated, since that only happens when a
+    record exists. The two files disagreed permanently.
+    """
+
+    def _failing_vs_random_runner(self, tmp_path):
+        calls = {"n": 0}
+
+        def run_eval(**kwargs):
+            calls["n"] += 1
+            if calls["n"] == 2:  # the vs-random match
+                raise RuntimeError("opponent pool unavailable")
+            return stub_eval_results(0.9)  # 0.9 > 0.55: would promote
+
+        return make_runner(tmp_path, env_id="tictactoe", solver=None, run_eval=run_eval)
+
+    def test_later_failure_leaves_best_model_untouched(self, tmp_path):
+        runner = self._failing_vs_random_runner(tmp_path)
+        runner.config.latest_model_path.write_text("NEW-MODEL")
+        runner.config.best_model_path.write_text("OLD-MODEL")
+
+        result = runner.run(iteration=4, eval_history=[])
+
+        assert result[:2] == (None, None)
+        assert runner.config.best_model_path.read_text() == "OLD-MODEL"
+        assert not runner.config.best_model_info_path.exists()
+        assert runner.best_model_iteration is None
+
+    def test_later_failure_records_nothing(self, tmp_path):
+        runner = self._failing_vs_random_runner(tmp_path)
+        history = []
+
+        runner.run(iteration=4, eval_history=history)
+
+        # Neither a promotion nor a record: the durable state is simply
+        # unchanged, which is reconstructible. The old ordering produced a
+        # promotion with no record, which is not.
+        assert history == []
+
+    def test_a_promotion_always_has_a_matching_record(self, tmp_path):
+        runner = make_runner(
+            tmp_path, env_id="tictactoe", solver=None, vs_best_win_rate=0.9
+        )
+        history = []
+
+        runner.run(iteration=4, eval_history=history)
+
+        assert runner.best_model_iteration == 4
+        assert len(history) == 1
+        assert history[0]["became_new_best"] is True
+        assert history[0]["iteration"] == 4
+
+    def test_opponent_iteration_names_the_model_played_against(self, tmp_path):
+        # The record is built before the promotion is applied, so this field
+        # is the opponent's iteration. Previously the promotion had already
+        # moved best_model_iteration to the candidate, so a winning candidate
+        # recorded itself as its own opponent.
+        runner = make_runner(
+            tmp_path, env_id="tictactoe", solver=None, vs_best_win_rate=0.9
+        )
+        runner.best_model_iteration = 3
+        history = []
+
+        runner.run(iteration=7, eval_history=history)
+
+        assert history[0]["vs_best_opponent_iteration"] == 3
+        assert runner.best_model_iteration == 7  # promotion still applied
 
 
 class TestSeamWiring:

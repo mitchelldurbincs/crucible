@@ -6,7 +6,12 @@ surface the mixin documents (in Cartridge2 that host is ``EvalRunner``).
 """
 
 import json
+import logging
+from pathlib import Path
 
+import pytest
+
+from crucible import atomic_io
 from crucible.orchestrator.config import LoopConfig
 from crucible.orchestrator.promotion import PromotionMixin, should_promote
 
@@ -125,6 +130,89 @@ class TestBestModelInfo:
         reloaded = PromotionHost(host.config)
         assert reloaded.best_solver_rate == 0.611
         assert reloaded.best_model_iteration == 7
+
+    def test_failed_promotion_leaves_previous_best_model_intact(
+        self, tmp_path, monkeypatch
+    ):
+        # A plain shutil.copy that dies partway leaves best.onnx truncated,
+        # and nothing else ever rewrites best.onnx -- the gatekeeper would be
+        # dead for the rest of the run with no way to recover automatically.
+        host = make_host(tmp_path)
+        host.config.latest_model_path.write_bytes(b"NEW-MODEL-BYTES")
+        host.config.best_model_path.write_bytes(b"OLD-MODEL-BYTES")
+
+        def half_copy(src, dst, *args, **kwargs):
+            Path(dst).write_bytes(b"NEW-MOD")  # truncated
+            raise OSError("no space left on device")
+
+        monkeypatch.setattr(atomic_io.shutil, "copy2", half_copy)
+
+        with pytest.raises(OSError, match="no space left"):
+            host.promote_to_best(7, 0.62)
+
+        assert host.config.best_model_path.read_bytes() == b"OLD-MODEL-BYTES"
+        assert set(p.name for p in host.config.models_dir.iterdir()) == {
+            "latest.onnx",
+            "best.onnx",
+        }
+
+    def test_failed_info_write_leaves_previous_info_intact(self, tmp_path):
+        host = make_host(tmp_path)
+        host.promote_to_best(3, 0.9)
+        good = host.config.best_model_info_path.read_text()
+
+        # Serialization fails partway through writing the new metadata.
+        with pytest.raises(TypeError):
+            host.promote_to_best(9, object())
+
+        assert host.config.best_model_info_path.read_text() == good
+        assert json.loads(good)["iteration"] == 3
+
+    def test_merge_preserves_existing_fields(self, tmp_path):
+        host = make_host(tmp_path)
+        host.promote_to_best(7, 0.62, metric="win_rate")
+
+        host._merge_best_model_info({"solver_value_optimal_rate": 0.61})
+
+        data = json.loads(host.config.best_model_info_path.read_text())
+        assert data["solver_value_optimal_rate"] == 0.61
+        assert data["iteration"] == 7  # not clobbered
+        assert data["win_rate_when_promoted"] == 0.62
+        assert data["promotion_metric"] == "win_rate"
+
+    def test_merge_refuses_to_overwrite_an_unreadable_file(self, tmp_path, caplog):
+        # The old code reset to {} on a read failure and wrote that back, so a
+        # truncated best_model.json became {"solver_value_optimal_rate": x} --
+        # losing `iteration`, which is what tells the next run which model
+        # best.onnx is.
+        host = make_host(tmp_path)
+        damaged = '{"iteration": 7, "win_rate_when_promoted": 0.9, '
+        host.config.best_model_info_path.write_text(damaged)
+
+        with caplog.at_level(logging.ERROR):
+            host._merge_best_model_info({"solver_value_optimal_rate": 0.61})
+
+        assert host.config.best_model_info_path.read_text() == damaged
+        assert "could not be read" in caplog.text
+
+    def test_merge_refuses_a_non_object_payload(self, tmp_path, caplog):
+        host = make_host(tmp_path)
+        host.config.best_model_info_path.write_text("[1, 2, 3]")
+
+        with caplog.at_level(logging.ERROR):
+            host._merge_best_model_info({"solver_value_optimal_rate": 0.61})
+
+        assert host.config.best_model_info_path.read_text() == "[1, 2, 3]"
+        assert "expected a JSON object" in caplog.text
+
+    def test_merge_creates_the_file_when_absent(self, tmp_path):
+        host = make_host(tmp_path)
+        assert not host.config.best_model_info_path.exists()
+
+        host._merge_best_model_info({"solver_value_optimal_rate": 0.61})
+
+        data = json.loads(host.config.best_model_info_path.read_text())
+        assert data == {"solver_value_optimal_rate": 0.61}
 
     def test_legacy_info_loads_with_none_rate(self, tmp_path):
         host = make_host(tmp_path)

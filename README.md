@@ -14,7 +14,23 @@ interfaces in `crucible.protocols`.
 ```bash
 pip install -e .           # library only, no runtime deps
 pip install -e ".[wandb]"  # + Weights & Biases logging support
+pip install -e ".[dev]"    # + pytest/ruff/black (what CI runs)
 ```
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+pytest              # 180+ tests, ~1s, no network or database required
+ruff check .
+black --check .
+```
+
+CI (`.github/workflows/ci.yml`) runs the suite on Python 3.10-3.13 plus
+Windows, and the lint/format gates once. The `PROTOCOL_MEMBERS` registry in
+`tests/test_protocols.py` is what makes a seam change fail the suite, so a
+green CI run is the check that this package's contract with its consumers
+still holds.
 
 ## Seam surface
 
@@ -117,9 +133,59 @@ three places: the `TrainSpec` field, the consumer's conversion
 not a defect: fields the loop does *not* control (weight decay, grad
 clipping, network arch, …) stay host-side and never pass through here.
 
+## Durability and failure behavior
+
+Every file this package writes that outlives the process -- `loop_stats.json`,
+`eval_stats.json`, `stats.json`, `best_model.json`, and the promoted
+`best.onnx` -- goes through `crucible.atomic_io`, which writes to a temp file
+in the destination's directory, fsyncs it, and renames. A crash mid-write
+leaves the previous file intact rather than a truncated one.
+
+Two failure behaviors are worth knowing before upgrading:
+
+1. **A corrupt `loop_stats.json` stops the run.** That file is the sole
+   source of truth for where a run resumes. A *missing* one still means
+   "start fresh"; an *unreadable* one now raises
+   `crucible.orchestrator.CorruptStateError` instead of silently resetting to
+   iteration 1 and retraining from scratch. The damaged file is moved to
+   `loop_stats.json.corrupt-<timestamp>` first, so the original path is free
+   for a deliberate fresh start and the bytes survive for diagnosis.
+
+2. **An unloadable model file is reported distinctly.** A `best.onnx` or
+   `latest.onnx` that the injected `policy_loader` rejects raises
+   `ModelLoadError` internally, which `EvalRunner.run` logs as its own
+   condition rather than as a generic "Evaluation failed". Evaluation stays
+   fail-soft -- the loop must not die over metrics -- but a broken gatekeeper
+   no longer looks like an ordinary skipped eval.
+
+Promotion is the last durable act of an evaluation: every match runs and the
+eval record is built before `best.onnx` changes, so a failure partway leaves
+the previous best model untouched with nothing recorded, rather than a
+promoted model no record accounts for. One consequence for readers of
+`eval_stats.json`: `vs_best_opponent_iteration` names the model actually
+played against, where it previously named the candidate itself on any
+iteration that promoted.
+
+`ActorRunner` shutdown escalates SIGTERM to SIGKILL. Any actor that survives
+both is listed in `ActorRunner.orphaned_actor_ids` and logged as an error --
+a surviving actor keeps writing transitions into the shared replay buffer, so
+a restarted run would train on a mix of fresh and stale-model data.
+
 ## Known issues
 
-None currently. The suite is green on both POSIX and Windows.
+The suite is green on both POSIX and Windows. Outstanding items, none
+blocking:
+
+- `LoopConfig.iterations` means "iterations this session" in `Orchestrator.run`
+  but "the whole run" in the `lr_total_steps` the trainer receives. On a
+  resumed run `start_step` can reach or exceed `lr_total_steps`, exhausting
+  the LR schedule. Fixing it changes training behavior on resume, so it is
+  deliberately held for a coordinated change with the consumer plus a Gate B
+  equivalence run.
+- The W&B logger is the one backend that is not an injected seam, and
+  `wandb_logger.DEFAULT_PROJECT` still names the reference consumer.
+- Timestamps are naive local time, and `stats.json` records eval times as
+  epoch floats re-stamped on every write rather than when the eval ran.
 
 (Previously, the 5 `TestActorRunnerRun` cases in `tests/test_actor_runner.py`
 that assert a successful run failed on Windows: the fake actor was a POSIX

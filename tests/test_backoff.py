@@ -66,6 +66,25 @@ class TestWaitWithBackoff:
         # loop keeps waiting well past what any positive max_wait allows.
         assert clock.sleeps == [40.0, MAX_BACKOFF_INTERVAL, MAX_BACKOFF_INTERVAL]
 
+    def test_bounded_wait_also_caps_the_backoff(self, clock):
+        # The previously-untested branch: with max_wait > 0 the cap became
+        # max_wait itself, so intervals doubled unchecked and a satisfied
+        # condition could go unnoticed for minutes. Only the max_wait=0 branch
+        # had coverage, which is why this survived.
+        wait_with_backoff(
+            lambda: clock.now >= 400.0, "condition", interval=2.0, max_wait=600.0
+        )
+
+        assert max(clock.sleeps) <= MAX_BACKOFF_INTERVAL
+        assert clock.sleeps[:5] == [2.0, 4.0, 8.0, 16.0, 32.0]
+
+    def test_cap_never_exceeds_a_short_max_wait(self, clock):
+        with pytest.raises(WaitTimeout):
+            wait_with_backoff(lambda: False, "condition", interval=1.0, max_wait=5.0)
+
+        assert clock.now == 5.0
+        assert max(clock.sleeps) <= 5.0
+
     def test_logs_waiting_message(self, clock, caplog):
         results = iter([False, True])
         test_logger = backoff.logging.getLogger("test_backoff")

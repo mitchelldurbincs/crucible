@@ -155,42 +155,66 @@ class Orchestrator:
         # Initialize shared replay buffer connection (reused across iterations)
         self._replay_buffer = replay_buffer_factory()
 
-        # Initialize components
-        self.stats_manager = StatsManager(config)
-        self.actor_runner = actor_runner_factory(
-            config, shutdown_check=lambda: self._shutdown_requested
-        )
+        # Everything after the buffer exists can fail -- auto-resume reads
+        # disk, make_logger raises when wandb.required is set, and the eval
+        # runner factory is host code. Any of those escaping would leak the
+        # buffer's connection, since there is no instance for the caller to
+        # close.
+        try:
+            # Initialize components
+            self.stats_manager = StatsManager(config)
+            self.actor_runner = actor_runner_factory(
+                config, shutdown_check=lambda: self._shutdown_requested
+            )
 
-        # Initialize state
-        self.iteration_history: list[IterationStats] = []
-        self.eval_history: list[dict] = []
+            # Initialize state
+            self.iteration_history: list[IterationStats] = []
+            self.eval_history: list[dict] = []
 
-        # Set up signal handlers for graceful shutdown. signal.signal only
-        # works on the main thread, so off it we skip rather than raise --
-        # request_shutdown() remains available either way.
-        if install_signal_handlers:
-            if threading.current_thread() is threading.main_thread():
-                signal.signal(signal.SIGINT, self._signal_handler)
-                signal.signal(signal.SIGTERM, self._signal_handler)
-            else:
-                logger.warning(
-                    "Not on the main thread; skipping SIGINT/SIGTERM handler "
-                    "installation (use request_shutdown() to stop the loop)"
-                )
+            # Set up signal handlers for graceful shutdown. signal.signal only
+            # works on the main thread, so off it we skip rather than raise --
+            # request_shutdown() remains available either way.
+            if install_signal_handlers:
+                if threading.current_thread() is threading.main_thread():
+                    signal.signal(signal.SIGINT, self._signal_handler)
+                    signal.signal(signal.SIGTERM, self._signal_handler)
+                else:
+                    logger.warning(
+                        "Not on the main thread; skipping SIGINT/SIGTERM handler "
+                        "installation (use request_shutdown() to stop the loop)"
+                    )
 
-        # Auto-resume from previous state if start_iteration is default (1)
-        self._auto_resume_if_needed()
+            # Auto-resume from previous state if start_iteration is default (1)
+            self._auto_resume_if_needed()
 
-        # W&B logger and eval runner are created after auto-resume so the
-        # run name reflects the actual starting iteration.
-        start = self.config.start_iteration
-        self.wandb_logger = make_logger(
-            wandb_config=config.wandb,
-            run_name=f"{config.env_id}_loop_it{start:03d}_{datetime.now():%Y%m%d-%H%M%S}",
-            run_config=self._run_config_dict(),
-            tags=(config.env_id, "alphazero", "loop"),
-        )
-        self.eval_runner = eval_runner_factory(config, wandb_logger=self.wandb_logger)
+            # W&B logger and eval runner are created after auto-resume so the
+            # run name reflects the actual starting iteration.
+            start = self.config.start_iteration
+            run_stamp = f"{datetime.now():%Y%m%d-%H%M%S}"
+            self.wandb_logger = make_logger(
+                wandb_config=config.wandb,
+                run_name=f"{config.env_id}_loop_it{start:03d}_{run_stamp}",
+                run_config=self._run_config_dict(),
+                tags=(config.env_id, "alphazero", "loop"),
+            )
+            self.eval_runner = eval_runner_factory(
+                config, wandb_logger=self.wandb_logger
+            )
+        except BaseException:
+            self._close_replay_buffer()
+            raise
+
+    def _close_replay_buffer(self) -> None:
+        """Release the shared transition store, reporting but not raising.
+
+        Called from the constructor's failure path and from :meth:`run`'s
+        ``finally``; in both cases an exception here would mask the outcome
+        the caller actually needs to see.
+        """
+        try:
+            self._replay_buffer.close()
+        except Exception:
+            logger.exception("Failed to close the replay buffer")
 
     def _signal_handler(self, signum: int, frame: Any) -> None:
         """Handle shutdown signals gracefully."""
@@ -575,11 +599,15 @@ class Orchestrator:
                 if stats:
                     self.iteration_history.append(stats)
                     self.stats_manager.save_loop_stats(self.iteration_history)
+
+            self._log_completion_summary(time.time() - loop_start)
         finally:
-            # Always close out the W&B run, including on shutdown or crash.
-            self.wandb_logger.finish()
-
-        self._log_completion_summary(time.time() - loop_start)
-
-        # Clean up shared resources
-        self._replay_buffer.close()
+            # Both the W&B run and the replay buffer's connection outlive
+            # individual iterations, so neither can be left to the success
+            # path: an exception escaping the loop used to skip the buffer's
+            # close() entirely and leak the connection. Nested so a failing
+            # finish() cannot prevent the close().
+            try:
+                self.wandb_logger.finish()
+            finally:
+                self._close_replay_buffer()

@@ -17,6 +17,8 @@ import signal
 import threading
 from types import SimpleNamespace
 
+import pytest
+
 from crucible.orchestrator import orchestrator as orchestrator_module
 from crucible.orchestrator.config import IterationStats, LoopConfig
 from crucible.orchestrator.orchestrator import Orchestrator, TrainSpec
@@ -160,7 +162,10 @@ class TestWandbLifecycle:
         assert recorder.finish_calls == 1
 
     def test_finish_called_when_iteration_raises(self, tmp_path, monkeypatch):
-        orchestrator, recorder = make_orchestrator(tmp_path, monkeypatch, iterations=1)
+        buffer = FakeReplayBuffer()
+        orchestrator, recorder = make_orchestrator(
+            tmp_path, monkeypatch, iterations=1, replay_buffer_factory=lambda: buffer
+        )
 
         def boom(iteration):
             raise RuntimeError("iteration exploded")
@@ -173,6 +178,34 @@ class TestWandbLifecycle:
             pass
 
         assert recorder.finish_calls == 1
+        # The buffer holds an external connection (PostgreSQL for the
+        # reference consumer). Closing it only on the success path leaked one
+        # per failed run, until the server's connection limit was reached.
+        assert buffer.close_calls == 1
+
+    def test_buffer_closed_even_if_wandb_finish_raises(self, tmp_path, monkeypatch):
+        class ExplodingFinishLogger(RecordingLogger):
+            def finish(self):
+                super().finish()
+                raise RuntimeError("wandb finish exploded")
+
+        buffer = FakeReplayBuffer()
+        monkeypatch.setattr(
+            orchestrator_module, "make_logger", lambda **kw: ExplodingFinishLogger()
+        )
+        orchestrator = Orchestrator(
+            LoopConfig(iterations=0, data_dir=tmp_path),
+            replay_buffer_factory=lambda: buffer,
+            trainer_factory=FakeTrainer,
+            actor_runner_factory=FakeActorRunner,
+            eval_runner_factory=FakeEvalRunner,
+            trace_starter=lambda: "trace-fixed",
+        )
+
+        with pytest.raises(RuntimeError, match="wandb finish exploded"):
+            orchestrator.run()
+
+        assert buffer.close_calls == 1
 
     def test_train_metrics_hook_maps_payload(self, tmp_path, monkeypatch):
         orchestrator, recorder = make_orchestrator(tmp_path, monkeypatch)
@@ -260,6 +293,40 @@ class TestSeamWiring:
         orchestrator.run()
 
         assert buffers[0].close_calls == 1
+
+    @pytest.mark.parametrize(
+        "failing_seam",
+        ["actor_runner_factory", "eval_runner_factory", "make_logger"],
+    )
+    def test_construction_failure_closes_the_replay_buffer(
+        self, tmp_path, monkeypatch, failing_seam
+    ):
+        # The buffer is opened first, so anything that raises after it leaves
+        # the caller with no object to close -- the connection is simply lost.
+        buffer = FakeReplayBuffer()
+
+        def boom(*args, **kwargs):
+            raise RuntimeError(f"{failing_seam} exploded")
+
+        seams = {
+            "replay_buffer_factory": lambda: buffer,
+            "trainer_factory": FakeTrainer,
+            "actor_runner_factory": FakeActorRunner,
+            "eval_runner_factory": FakeEvalRunner,
+            "trace_starter": lambda: "trace-fixed",
+        }
+        if failing_seam == "make_logger":
+            monkeypatch.setattr(orchestrator_module, "make_logger", boom)
+        else:
+            monkeypatch.setattr(
+                orchestrator_module, "make_logger", lambda **kw: RecordingLogger()
+            )
+            seams[failing_seam] = boom
+
+        with pytest.raises(RuntimeError, match="exploded"):
+            Orchestrator(LoopConfig(data_dir=tmp_path), **seams)
+
+        assert buffer.close_calls == 1
 
     def test_replay_buffer_cleared_and_counted_per_iteration(
         self, tmp_path, monkeypatch
